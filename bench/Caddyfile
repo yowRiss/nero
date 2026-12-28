@@ -1,0 +1,49 @@
+# Equivalent Caddy configuration for the bench/run.sh scenarios.
+#
+# !!! This file was NOT executed in the baseline environment: Caddy was not
+# !!! installed there. It is a starting point for an apples-to-apples run, not
+# !!! a measured result. Adjust paths/versions for your system.
+#
+# Setup:
+#   sudo mkdir -p /var/www/nero-bench/site
+#   # create small.txt (1 KiB), medium.bin (64 KiB), large.bin (8 MiB) there
+#   # (see bench/README.md for the generator snippet)
+#
+# Run (foreground):
+#   caddy run --config bench/Caddyfile --adapter caddyfile
+#
+# Ports match bench/run.sh defaults: static 18080, proxy 18081, upstream 18082.
+# Admin API and automatic HTTPS are disabled; logs are discarded so that
+# logging matches the NERO benchmark instances. HTTP/2 is only negotiated over
+# TLS, so plain HTTP uses HTTP/1.1 like NERO 0.1.0.
+
+{
+    admin off
+    auto_https off
+}
+
+# Static site: scenarios small.txt, medium.bin, large.bin.
+:18080 {
+    root * /var/www/nero-bench/site
+    file_server
+    log {
+        output discard
+    }
+}
+
+# Static upstream for the proxy scenario.
+:18082 {
+    root * /var/www/nero-bench/site
+    file_server
+    log {
+        output discard
+    }
+}
+
+# Reverse proxy: scenario proxy (/small.txt).
+:18081 {
+    reverse_proxy 127.0.0.1:18082
+    log {
+        output discard
+    }
+}
