@@ -410,3 +410,33 @@ async fn proxy_reuses_upstream_connections() {
     );
     ts.stop().await;
 }
+
+#[tokio::test]
+async fn slow_request_body_times_out_with_408() {
+    let upstream = start_upstream(|req| UpstreamReply::ok(req.body.clone())).await;
+    let dir = tempfile::tempdir().unwrap();
+    let ts = start_server(
+        &proxy_config(upstream.addr, "body_read_timeout = \"200ms\"", ""),
+        dir.path(),
+    )
+    .await;
+    let addr = ts.data_addr();
+    let mut conn = connect(addr).await.unwrap();
+    conn.timeout = Duration::from_secs(4);
+    let started = std::time::Instant::now();
+    conn.send_str(
+        "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\nConnection: close\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    // Send one byte of the declared body, then stall.
+    conn.send_str("a").await.unwrap();
+    let r = conn.read_response(false).await.unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(r.status, 408, "raw head: {}", r.raw_head);
+    assert!(
+        elapsed >= Duration::from_millis(120) && elapsed < Duration::from_secs(3),
+        "body timeout elapsed: {elapsed:?}"
+    );
+    ts.stop().await;
+}

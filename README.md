@@ -82,7 +82,7 @@ cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
 
-The suite currently contains 119 library unit tests and integration tests for CLI (5), HTTP (11), observability (8), proxy (10), static routes (19), and TLS/HTTPS (12), for 184 tests in total. Add `--offline` to cargo commands when the dependency cache is already populated. CI runs the same checks on x86_64 and ARM64, checks the 1.85 MSRV, and runs `cargo deny` and `cargo audit` (see [.github/workflows/ci.yml](.github/workflows/ci.yml) and [deny.toml](deny.toml)).
+The suite currently contains 120 library unit tests and integration tests for CLI (5), HTTP (11), observability (8), proxy (11), static routes (19), and TLS/HTTPS (13), for 187 tests in total. Add `--offline` to cargo commands when the dependency cache is already populated. CI runs the same checks on x86_64 and ARM64, checks the 1.85 MSRV, and runs `cargo deny` and `cargo audit` (see [.github/workflows/ci.yml](.github/workflows/ci.yml) and [deny.toml](deny.toml)).
 
 ## Benchmarks
 

@@ -617,6 +617,34 @@ mod tests {
     }
 
     #[test]
+    fn normalize_path_never_produces_unsafe_paths() {
+        let alphabet = b"/.%aAbBcC0123456789\0?&#";
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..5000 {
+            let len = (next() % 24) as usize;
+            let mut input = String::from("/");
+            for _ in 0..len {
+                let byte = alphabet[(next() as usize) % alphabet.len()];
+                input.push(byte as char);
+            }
+            if let Ok(path) = normalize_path(&input) {
+                assert!(path.starts_with('/'));
+                assert!(!path.contains('\0'));
+                assert!(
+                    path.split('/').all(|seg| seg != ".." && seg != "."),
+                    "unsafe normalized path {path:?} from {input:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn blocked_headers() {
         assert!(is_blocked_config_header("Transfer-Encoding"));
         assert!(is_blocked_config_header("content-length"));

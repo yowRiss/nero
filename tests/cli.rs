@@ -3,19 +3,11 @@
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_nero")
-}
-
-fn free_two_ports() -> (u16, u16) {
-    let a = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let b = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let pa = a.local_addr().unwrap().port();
-    let pb = b.local_addr().unwrap().port();
-    assert_ne!(pa, pb);
-    (pa, pb)
 }
 
 fn write_config(dir: &std::path::Path, port: u16, admin_port: u16) -> std::path::PathBuf {
@@ -239,17 +231,6 @@ fn http_get(addr: SocketAddr, path: &str) -> std::io::Result<String> {
     Ok(response)
 }
 
-fn wait_for_port(addr: SocketAddr, timeout: Duration) -> bool {
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
-        if TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok() {
-            return true;
-        }
-        std::thread::sleep(Duration::from_millis(30));
-    }
-    false
-}
-
 fn wait_with_timeout(
     child: &mut std::process::Child,
     timeout: Duration,
@@ -268,33 +249,85 @@ fn wait_with_timeout(
 #[test]
 fn run_serves_requests_and_exits_gracefully_on_sigterm() {
     let dir = tempfile::tempdir().unwrap();
-    let (port, admin_port) = free_two_ports();
-    let cfg = write_config(dir.path(), port, admin_port);
+    // Port 0 lets the OS pick both ports, avoiding cross-process port races;
+    // the addresses are read back from the structured startup logs.
+    let cfg = write_config(dir.path(), 0, 0);
     let mut child = Command::new(binary())
         .arg("run")
         .arg("-c")
         .arg(&cfg)
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-    assert!(
-        wait_for_port(addr, Duration::from_secs(10)),
-        "server did not start; stderr: {:?}",
-        child.stderr.take().map(|mut s| {
-            let mut b = String::new();
-            let _ = s.read_to_string(&mut b);
-            b
+    let stdout = child.stdout.take().unwrap();
+    let lines = Arc::new(Mutex::new(Vec::<String>::new()));
+    let lines_thread = {
+        let lines = lines.clone();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(stdout).lines() {
+                match line {
+                    Ok(line) => lines.lock().unwrap().push(line),
+                    Err(_) => break,
+                }
+            }
         })
-    );
+    };
 
-    let response = http_get(addr, "/").expect("GET /");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut data_addr: Option<SocketAddr> = None;
+    let mut admin_addr: Option<SocketAddr> = None;
+    while Instant::now() < deadline && (data_addr.is_none() || admin_addr.is_none()) {
+        for line in lines.lock().unwrap().iter() {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(line) {
+                let event = value["event"].as_str().unwrap_or("");
+                let addr = value["address"]
+                    .as_str()
+                    .and_then(|a| a.parse::<SocketAddr>().ok());
+                match (event, addr) {
+                    ("listener.started", Some(a)) => data_addr = Some(a),
+                    ("admin.started", Some(a)) => admin_addr = Some(a),
+                    _ => {}
+                }
+            }
+        }
+        if data_addr.is_some() && admin_addr.is_some() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let (addr, admin) = match (data_addr, admin_addr) {
+        (Some(data), Some(admin)) => (data, admin),
+        _ => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let mut stderr = String::new();
+            if let Some(mut s) = child.stderr.take() {
+                let _ = s.read_to_string(&mut stderr);
+            }
+            panic!(
+                "server did not report its listener addresses; stderr: {stderr}; stdout: {:?}",
+                lines.lock().unwrap()
+            );
+        }
+    };
+
+    let response = match http_get(addr, "/") {
+        Ok(response) => response,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "GET / failed: {e}; server stdout: {:?}",
+                lines.lock().unwrap()
+            );
+        }
+    };
     assert!(response.starts_with("HTTP/1.1 200"), "response: {response}");
     assert!(response.contains("cli-test-body"), "response: {response}");
 
     // Admin health endpoint works.
-    let admin: SocketAddr = format!("127.0.0.1:{admin_port}").parse().unwrap();
     let health = http_get(admin, "/__internal/health").expect("health");
     assert!(health.starts_with("HTTP/1.1 200"), "health: {health}");
     assert!(
@@ -317,6 +350,7 @@ fn run_serves_requests_and_exits_gracefully_on_sigterm() {
         }
     };
     assert!(exit.success(), "server exited with {exit:?}");
+    let _ = lines_thread.join();
 }
 
 #[test]

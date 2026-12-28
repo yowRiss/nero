@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use common::*;
 use nero::config::parse_config_str_with_base;
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 use tokio_rustls::rustls;
 use tokio_rustls::rustls::client::danger::{
@@ -785,4 +786,62 @@ root = "."
         "validation error needs a suggested fix"
     );
     assert_eq!(err.location.as_deref(), Some("servers[0].tls"));
+}
+
+#[tokio::test]
+async fn tls_handshake_timeout_closes_silent_clients() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(dir.path(), "index.html", b"ok");
+    let cfg = format!(
+        r#"{header}
+[timeouts]
+tls_handshake = "200ms"
+[[servers]]
+listen = ["127.0.0.1:0"]
+server_names = ["localhost"]
+{tls}
+[[servers.routes]]
+path_prefix = "/"
+root = "."
+"#,
+        header = config_header(false),
+        tls = tls_table("localhost.pem", "localhost.key", "1.2"),
+    );
+    let ts = start_server(&cfg, dir.path()).await;
+    let addr = ts.data_addr();
+    // Connect but never start a TLS ClientHello.
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    let started = std::time::Instant::now();
+    let mut buf = [0u8; 16];
+    let result = tokio::time::timeout(Duration::from_secs(3), stream.read(&mut buf))
+        .await
+        .expect("server should close the connection after the handshake timeout");
+    let elapsed = started.elapsed();
+    match result {
+        Ok(0) => {}
+        Ok(_) => panic!("unexpected bytes from server before handshake"),
+        Err(_) => {} // reset is also acceptable
+    }
+    assert!(
+        elapsed >= Duration::from_millis(120) && elapsed < Duration::from_secs(2),
+        "handshake timeout elapsed: {elapsed:?}"
+    );
+    // The server is still healthy after a timed-out handshake.
+    let resp = tls_request_get(addr).await;
+    assert_eq!(resp, 200);
+    ts.stop().await;
+}
+
+/// Small helper: one HTTPS GET through the fixture verifier.
+async fn tls_request_get(addr: SocketAddr) -> u16 {
+    let mut conn = connect_tls_with(
+        addr,
+        "localhost",
+        client_config(ALL_VERSIONS, &[b"http/1.1"]),
+    )
+    .await
+    .expect("TLS connect");
+    let resp = get(&mut conn, "localhost", "/index.html").await;
+    assert_eq!(resp.body_string(), "ok");
+    resp.status
 }

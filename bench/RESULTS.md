@@ -86,6 +86,8 @@ Every sample is below the PRD's 200 ms startup target and its 50 ms stretch targ
 
 Idle RSS is below the PRD's 20 MB idle target. The post-load figure is a snapshot after 5 runs of each scenario; it is not a leak test (see the soak smoke below), and it includes pages touched while streaming the 8 MiB file.
 
+**Memory per idle keep-alive connection (ad-hoc, not part of `run.sh`).** A separate lightweight check on the same host and release binary opened 128 plain-HTTP keep-alive connections (each completed one `GET /index.html` of 1 KiB and then stayed idle), reading `VmRSS` from `/proc`. RSS went from 5,540 KiB idle to 8,668 KiB with 128 idle connections, a delta of about **24.4 KiB per idle connection** (target: ≤ 32 KiB MVP, ≤ 16 KiB stretch). After closing the connections RSS read 8,872 KiB (allocator retention). This is a rough single-point measurement, not the 10,000-connection PRD goal.
+
 ## Soak smoke run (not the 72-hour soak)
 
 The 72-hour soak required by the release criteria has **not** been run. A 20-second smoke run validated the harness and gave:
