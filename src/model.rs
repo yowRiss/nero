@@ -252,6 +252,8 @@ pub struct ServerConfig {
     /// Lowercased host names served by this block.
     pub server_names: Vec<String>,
     pub redirect_to_https: bool,
+    /// Port used in the `Location` of HTTP-to-HTTPS redirects.
+    pub https_port: u16,
     pub tls: Option<Arc<TlsConfig>>,
     /// Server-level header operations, applied to every response including errors.
     pub headers: HeaderOps,

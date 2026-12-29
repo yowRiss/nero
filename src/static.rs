@@ -24,9 +24,10 @@ use tokio::fs::File;
 use tokio::io::{AsyncRead, AsyncSeekExt, ReadBuf};
 
 use crate::http_util::{
-    body_empty, box_body, content_range, error_response, glob_match, if_none_match_matches,
-    if_range_allows, is_dotfile_path, make_etag, mime_for_path, not_modified_since, parse_range,
-    range_not_satisfiable, strip_body_for_head, RangeSpec, ResBody,
+    body_empty, body_full, box_body, content_range, error_response, glob_match,
+    if_none_match_matches, if_range_allows, is_dotfile_path, make_etag, mime_for_path,
+    not_modified_since, parse_range, range_not_satisfiable, strip_body_for_head, RangeSpec,
+    ResBody,
 };
 use crate::model::{Config, RequestMeta, RouteAction, RouteConfig};
 
@@ -50,76 +51,150 @@ pub async fn handle_static(
         return resp;
     }
 
-    let root = match &route.action {
-        RouteAction::Static { root } => root.as_path(),
+    let RouteAction::Static { root } = &route.action else {
         // The core only calls this handler for static routes; stay safe anyway.
-        _ => return error_for(StatusCode::INTERNAL_SERVER_ERROR, is_head),
+        return error_for(StatusCode::INTERNAL_SERVER_ERROR, is_head);
     };
+    match locate(&meta.path, route).await {
+        Located::File {
+            canonical,
+            mime_name,
+            ..
+        } => serve_file(meta, req_headers, config, &canonical, &mime_name).await,
+        Located::NeedsSlash => redirect_to_directory(meta),
+        Located::Missing => {
+            fallback_or_not_found(meta, req_headers, route, config, root, is_head).await
+        }
+        Located::OtherRoute => error_for(StatusCode::NOT_FOUND, is_head),
+        Located::Denied => error_for(StatusCode::FORBIDDEN, is_head),
+        Located::Error => error_for(StatusCode::INTERNAL_SERVER_ERROR, is_head),
+    }
+}
 
+/// What a request path refers to on a static route.
+pub(crate) enum Located {
+    File {
+        /// The path below the root as requested, before symlinks are resolved.
+        candidate: PathBuf,
+        canonical: PathBuf,
+        /// Name that selects the MIME type.
+        mime_name: String,
+    },
+    /// A directory requested without its trailing slash.
+    NeedsSlash,
+    /// Nothing to serve; the SPA fallback may apply.
+    Missing,
+    Denied,
+    /// The path does not belong to this route.
+    OtherRoute,
+    Error,
+}
+
+/// Apply every access rule of a static route and find the file for a
+/// normalized request path.
+pub(crate) async fn locate(path: &str, route: &RouteConfig) -> Located {
+    let RouteAction::Static { root } = &route.action else {
+        return Located::Error;
+    };
     // Defensive: never slice a path that the core did not select this route for.
-    if !route.matches_path(&meta.path) {
-        return error_for(StatusCode::NOT_FOUND, is_head);
+    if !route.matches_path(path) {
+        return Located::OtherRoute;
     }
-
     // 2. Denied path patterns apply to the original request path.
-    if path_denied(&meta.path, &route.deny_paths) {
-        return error_for(StatusCode::FORBIDDEN, is_head);
+    if path_denied(path, &route.deny_paths) {
+        return Located::Denied;
     }
-
     // 3. Dotfiles are denied by default (`/.well-known/` is exempt).
-    if !route.allow_dotfiles && is_dotfile_path(&meta.path) {
-        return error_for(StatusCode::FORBIDDEN, is_head);
+    if !route.allow_dotfiles && is_dotfile_path(path) {
+        return Located::Denied;
+    }
+    // 4. Resolve the request path beneath the document root.
+    let relative = route.relative_path(path);
+    let Some(candidate) = join_under(root, relative) else {
+        return Located::Denied;
+    };
+    let directory = match resolve_under_root(&candidate, root).await {
+        Resolution::File(canonical) => {
+            return Located::File {
+                candidate,
+                canonical,
+                mime_name: relative.to_string(),
+            }
+        }
+        Resolution::Directory(directory) => directory,
+        Resolution::Missing => return Located::Missing,
+        Resolution::Denied => return Located::Denied,
+        Resolution::Error => return Located::Error,
+    };
+    // 5. Directories always redirect to their trailing-slash form.
+    if !path.ends_with('/') {
+        return Located::NeedsSlash;
+    }
+    for index_name in &route.index {
+        if !route.allow_dotfiles && is_dotfile_name(index_name) {
+            continue;
+        }
+        let Some(candidate) = join_under(&directory, index_name) else {
+            continue;
+        };
+        match resolve_under_root(&candidate, root).await {
+            Resolution::File(canonical) => {
+                return Located::File {
+                    candidate,
+                    canonical,
+                    mime_name: index_name.clone(),
+                }
+            }
+            Resolution::Denied => return Located::Denied,
+            Resolution::Error => return Located::Error,
+            Resolution::Directory(_) | Resolution::Missing => continue,
+        }
+    }
+    Located::Missing
+}
+
+/// Validators and representation headers of one file version.
+pub(crate) struct Described {
+    pub(crate) etag: String,
+    pub(crate) modified: SystemTime,
+    last_modified: String,
+    content_type: HeaderValue,
+    len: u64,
+}
+
+pub(crate) fn describe(
+    metadata: &std::fs::Metadata,
+    mime_name: &str,
+    config: &Config,
+) -> Described {
+    let modified = file_modified(metadata);
+    Described::new(metadata.len(), modified, mime_name, config)
+}
+
+impl Described {
+    fn new(len: u64, modified: SystemTime, mime_name: &str, config: &Config) -> Self {
+        let content_type = mime_for_path(mime_name, &config.http.mime_types);
+        Described {
+            etag: make_etag(modified, len),
+            modified,
+            last_modified: httpdate::fmt_http_date(modified),
+            content_type: HeaderValue::from_str(&content_type)
+                .unwrap_or(HeaderValue::from_static("application/octet-stream")),
+            len,
+        }
     }
 
-    // 4. Resolve the request path beneath the document root.
-    let relative = route.relative_path(&meta.path);
-    let Some(candidate) = join_under(root, relative) else {
-        return error_for(StatusCode::FORBIDDEN, is_head);
-    };
-
-    match resolve_under_root(&candidate, root).await {
-        Resolution::File(canonical, metadata) => {
-            serve_file(meta, req_headers, config, &canonical, &metadata, relative).await
+    /// Headers for a full (`200`) or `304` response.
+    pub(crate) fn headers(&self, status: StatusCode) -> HeaderMap {
+        let mut headers = HeaderMap::with_capacity(8);
+        if status != StatusCode::NOT_MODIFIED {
+            headers.insert(CONTENT_TYPE, self.content_type.clone());
+            headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+            headers.insert(CONTENT_LENGTH, HeaderValue::from(self.len));
         }
-        Resolution::Directory(directory) => {
-            // 5. Directories always redirect to their trailing-slash form.
-            if !meta.path.ends_with('/') {
-                return redirect_to_directory(meta);
-            }
-            for index_name in &route.index {
-                if !route.allow_dotfiles && is_dotfile_name(index_name) {
-                    continue;
-                }
-                let Some(index_candidate) = join_under(&directory, index_name) else {
-                    continue;
-                };
-                match resolve_under_root(&index_candidate, root).await {
-                    Resolution::File(canonical, metadata) => {
-                        return serve_file(
-                            meta,
-                            req_headers,
-                            config,
-                            &canonical,
-                            &metadata,
-                            index_name,
-                        )
-                        .await;
-                    }
-                    Resolution::Denied => return error_for(StatusCode::FORBIDDEN, is_head),
-                    Resolution::Error => {
-                        return error_for(StatusCode::INTERNAL_SERVER_ERROR, is_head)
-                    }
-                    Resolution::Directory(_) | Resolution::Missing => continue,
-                }
-            }
-            // No index file: fall back for HTML navigations, otherwise 404.
-            fallback_or_not_found(meta, req_headers, route, config, root, is_head).await
-        }
-        Resolution::Missing => {
-            fallback_or_not_found(meta, req_headers, route, config, root, is_head).await
-        }
-        Resolution::Denied => error_for(StatusCode::FORBIDDEN, is_head),
-        Resolution::Error => error_for(StatusCode::INTERNAL_SERVER_ERROR, is_head),
+        insert_str(&mut headers, ETAG, &self.etag);
+        insert_str(&mut headers, LAST_MODIFIED, &self.last_modified);
+        headers
     }
 }
 
@@ -127,12 +202,12 @@ pub async fn handle_static(
 // Path resolution
 // ---------------------------------------------------------------------------
 
-/// A resolved regular file kept briefly so repeat requests skip the
-/// canonicalize/stat round-trips (each of which is a blocking-pool hop).
+/// A resolved path kept briefly so repeat requests skip the canonicalize/stat
+/// round-trips (each of which is a blocking-pool hop). File metadata is never
+/// cached: it always comes from the file being served.
 #[derive(Clone)]
 struct CachedFile {
     canonical: PathBuf,
-    metadata: FileMetadata,
     checked: Instant,
 }
 
@@ -178,8 +253,8 @@ fn cache_store(candidate: &Path, entry: CachedFile) {
 
 /// Outcome of resolving a candidate path beneath the document root.
 enum Resolution {
-    /// A regular file inside the root with its metadata.
-    File(PathBuf, FileMetadata),
+    /// A regular file inside the root.
+    File(PathBuf),
     /// A directory inside the root.
     Directory(PathBuf),
     /// The path does not exist (or is not a regular file/directory).
@@ -226,12 +301,15 @@ fn resolution_for_error(err: &io::Error) -> Resolution {
 /// Canonicalize `candidate`, verify it stays beneath `root`, and classify it.
 ///
 /// Regular files are cached for [`CACHE_TTL`] to keep the hot path to one
-/// blocking-pool hop (the actual file open). The cache never widens the
-/// containment check: entries are only stored after canonicalization and the
-/// `starts_with(root)` test succeed.
+/// blocking-pool hop (the actual file open). The cache is shared by all routes,
+/// whose roots may overlap, so containment is checked against this route's
+/// `root` on every lookup.
 async fn resolve_under_root(candidate: &Path, root: &Path) -> Resolution {
     if let Some(entry) = cache_lookup(candidate) {
-        return Resolution::File(entry.canonical, entry.metadata);
+        if !entry.canonical.starts_with(root) {
+            return Resolution::Denied;
+        }
+        return Resolution::File(entry.canonical);
     }
     let canonical = match tokio::fs::canonicalize(candidate).await {
         Ok(path) => path,
@@ -245,19 +323,14 @@ async fn resolve_under_root(candidate: &Path, root: &Path) -> Resolution {
     match tokio::fs::metadata(&canonical).await {
         Ok(metadata) if metadata.is_dir() => Resolution::Directory(canonical),
         Ok(metadata) if metadata.is_file() => {
-            let file = FileMetadata {
-                len: metadata.len(),
-                modified: file_modified(&metadata),
-            };
             cache_store(
                 candidate,
                 CachedFile {
                     canonical: canonical.clone(),
-                    metadata: file,
                     checked: Instant::now(),
                 },
             );
-            Resolution::File(canonical, file)
+            Resolution::File(canonical)
         }
         Ok(_) => Resolution::Missing,
         Err(err) => resolution_for_error(&err),
@@ -317,7 +390,8 @@ fn insert_str(headers: &mut HeaderMap, name: HeaderName, value: &str) -> bool {
 
 /// 301 redirect from `/dir` to `/dir/`, preserving the query string.
 fn redirect_to_directory(meta: &RequestMeta) -> Response<ResBody> {
-    let mut location = meta.raw_path.clone();
+    // Browsers read a leading `//` as the start of a host name.
+    let mut location = format!("/{}", meta.raw_path.trim_start_matches('/'));
     if !location.ends_with('/') {
         location.push('/');
     }
@@ -381,16 +455,8 @@ async fn fallback_or_not_found(
         return error_for(StatusCode::NOT_FOUND, is_head);
     };
     match resolve_under_root(&candidate, root).await {
-        Resolution::File(canonical, metadata) => {
-            serve_file(
-                meta,
-                req_headers,
-                config,
-                &canonical,
-                &metadata,
-                &normalized,
-            )
-            .await
+        Resolution::File(canonical) => {
+            serve_file(meta, req_headers, config, &canonical, &normalized).await
         }
         Resolution::Denied => error_for(StatusCode::FORBIDDEN, is_head),
         Resolution::Error => error_for(StatusCode::INTERNAL_SERVER_ERROR, is_head),
@@ -413,34 +479,79 @@ fn file_modified(metadata: &std::fs::Metadata) -> SystemTime {
     }
 }
 
+/// Contents of a file about to be served.
+enum Opened {
+    /// `HEAD`: no body is needed.
+    MetadataOnly,
+    /// A small file, read together with its metadata in one blocking call.
+    Memory(Bytes),
+    Stream(File),
+}
+
+/// Open a resolved file and read the metadata of that same open file, so the
+/// validators and length always describe the bytes that are sent even when the
+/// path is replaced concurrently. `HEAD` only needs the metadata. Returns
+/// `None` when the path is no longer a regular file.
+async fn open_file(path: &Path, is_head: bool) -> io::Result<Option<(Opened, FileMetadata)>> {
+    let path = path.to_path_buf();
+    let opened = tokio::task::spawn_blocking(move || {
+        if is_head {
+            return Ok::<_, io::Error>((Opened::MetadataOnly, std::fs::metadata(&path)?));
+        }
+        let mut file = std::fs::File::open(&path)?;
+        let metadata = file.metadata()?;
+        if metadata.is_file() && metadata.len() <= CHUNK_SIZE as u64 {
+            let mut bytes = Vec::with_capacity(metadata.len() as usize);
+            io::Read::read_to_end(&mut io::Read::take(&mut file, metadata.len()), &mut bytes)?;
+            if bytes.len() as u64 != metadata.len() {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            return Ok((Opened::Memory(bytes.into()), metadata));
+        }
+        Ok((Opened::Stream(File::from_std(file)), metadata))
+    })
+    .await
+    .map_err(io::Error::other)??;
+    let (content, metadata) = opened;
+    if !metadata.is_file() {
+        return Ok(None);
+    }
+    let described = FileMetadata {
+        len: metadata.len(),
+        modified: file_modified(&metadata),
+    };
+    Ok(Some((content, described)))
+}
+
 /// Serve a resolved regular file: conditionals, single range, and streaming.
 async fn serve_file(
     meta: &RequestMeta,
     req_headers: &HeaderMap,
     config: &Config,
     canonical: &Path,
-    metadata: &FileMetadata,
     mime_name: &str,
 ) -> Response<ResBody> {
     let is_head = meta.method == Method::HEAD;
-    let len = metadata.len;
-    let modified = metadata.modified;
-    let etag = make_etag(modified, len);
-    let last_modified = httpdate::fmt_http_date(modified);
+    let (content, FileMetadata { len, modified }) = match open_file(canonical, is_head).await {
+        Ok(Some(opened)) => opened,
+        Ok(None) => return error_for(StatusCode::NOT_FOUND, is_head),
+        Err(err) => return error_for(status_for_io_error(&err), is_head),
+    };
+    let described = Described::new(len, modified, mime_name, config);
+    let etag = described.etag.as_str();
 
     // 8. If-None-Match takes precedence over If-Modified-Since. Conditionals
     // are evaluated before ranges, so a matching validator wins with 304.
     let not_modified = if req_headers.contains_key(IF_NONE_MATCH) {
         // A present (even unparseable) If-None-Match suppresses If-Modified-Since.
-        if_none_match_matches(req_headers, &etag) == Some(true)
+        if_none_match_matches(req_headers, etag) == Some(true)
     } else {
         not_modified_since(req_headers, modified).unwrap_or(false)
     };
     if not_modified {
         let mut resp = Response::new(body_empty());
         *resp.status_mut() = StatusCode::NOT_MODIFIED;
-        insert_str(resp.headers_mut(), ETAG, &etag);
-        insert_str(resp.headers_mut(), LAST_MODIFIED, &last_modified);
+        *resp.headers_mut() = described.headers(StatusCode::NOT_MODIFIED);
         return resp;
     }
 
@@ -453,7 +564,7 @@ async fn serve_file(
                 return finish_for_head(range_not_satisfiable(len), is_head);
             }
             RangeSpec::Single(start, end) => {
-                if if_range_allows(req_headers, &etag, modified) {
+                if if_range_allows(req_headers, etag, modified) {
                     range = Some((start, end));
                 }
             }
@@ -469,33 +580,26 @@ async fn serve_file(
     let mut resp = Response::new(body_empty());
     *resp.status_mut() = status;
     {
+        *resp.headers_mut() = described.headers(status);
         let headers = resp.headers_mut();
-        let content_type = mime_for_path(mime_name, &config.http.mime_types);
-        if !insert_str(headers, CONTENT_TYPE, content_type.as_ref()) {
-            headers.insert(
-                CONTENT_TYPE,
-                HeaderValue::from_static("application/octet-stream"),
-            );
-        }
-        insert_str(headers, ETAG, &etag);
-        insert_str(headers, LAST_MODIFIED, &last_modified);
-        headers.insert(ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-        insert_str(headers, CONTENT_LENGTH, &body_len.to_string());
+        headers.insert(CONTENT_LENGTH, HeaderValue::from(body_len));
         if let Some((start, end)) = range {
             insert_str(headers, CONTENT_RANGE, &content_range(start, end, len));
         }
     }
 
-    // 10. HEAD returns the same headers and status without opening the file.
-    if is_head {
-        return resp;
-    }
-
-    // 11. Open and stream the file, seeking to the range start when needed.
-    let mut file = match File::open(canonical).await {
-        Ok(file) => file,
-        Err(err) => return error_for(status_for_io_error(&err), false),
+    // 10. HEAD returns the same headers and status without a body.
+    let mut file = match content {
+        Opened::MetadataOnly => return resp,
+        Opened::Memory(bytes) => {
+            let end = start + body_len;
+            *resp.body_mut() = body_full(bytes.slice(start as usize..end as usize));
+            return resp;
+        }
+        Opened::Stream(file) => file,
     };
+
+    // 11. Stream the file, seeking to the range start when needed.
     if start > 0 {
         if let Err(err) = file.seek(SeekFrom::Start(start)).await {
             return error_for(status_for_io_error(&err), false);

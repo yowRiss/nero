@@ -7,6 +7,13 @@
 
 pub mod cli;
 pub mod config;
+#[cfg(target_os = "linux")]
+mod fast;
+#[cfg(target_os = "linux")]
+mod fast_proxy;
+#[cfg(target_os = "linux")]
+mod file_cache;
+pub mod framing;
 pub mod http_util;
 pub mod logger;
 pub mod metrics;
@@ -17,3 +24,4 @@ pub mod server;
 pub mod static_files;
 pub mod timeout_io;
 pub mod tls;
+pub mod worker;

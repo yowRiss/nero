@@ -117,7 +117,19 @@ impl Logger {
             .name("nero-log".to_string())
             .spawn(move || {
                 let mut out = std::io::BufWriter::new(writer);
-                while let Ok(msg) = rx.recv() {
+                loop {
+                    // Flush only when no record is waiting, so a burst is
+                    // written with few system calls and nothing is delayed.
+                    let msg = match rx.try_recv() {
+                        Ok(msg) => msg,
+                        Err(_) => {
+                            let _ = out.flush();
+                            match rx.recv() {
+                                Ok(msg) => msg,
+                                Err(_) => break,
+                            }
+                        }
+                    };
                     match msg {
                         Outgoing::Shutdown => break,
                         Outgoing::Record(rec) => {
@@ -125,13 +137,10 @@ impl Logger {
                                 LogFormat::Json => format_json(&rec),
                                 LogFormat::Text => format_text(&rec),
                             };
-                            if out.write_all(line.as_bytes()).is_err()
-                                || out.write_all(b"\n").is_err()
-                                || out.flush().is_err()
-                            {
-                                // A broken stdout must never take the server
-                                // down; keep draining so senders never block.
-                            }
+                            // A broken stdout must never take the server
+                            // down; keep draining so senders never block.
+                            let _ = out.write_all(line.as_bytes());
+                            let _ = out.write_all(b"\n");
                         }
                     }
                 }

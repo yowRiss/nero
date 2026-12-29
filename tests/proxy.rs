@@ -440,3 +440,113 @@ async fn slow_request_body_times_out_with_408() {
     );
     ts.stop().await;
 }
+
+#[tokio::test]
+async fn response_timeout_does_not_count_a_steady_upload() {
+    let upstream = start_upstream(|req| UpstreamReply::ok(req.body.clone())).await;
+    let dir = tempfile::tempdir().unwrap();
+    let ts = start_server(
+        &proxy_config(upstream.addr, "", "response_timeout = \"300ms\""),
+        dir.path(),
+    )
+    .await;
+    let mut conn = connect(ts.data_addr()).await.unwrap();
+    conn.send_str("POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 8\r\n\r\n")
+        .await
+        .unwrap();
+    // 800 ms in total, with one pause longer than the response timeout.
+    for pause in [50, 50, 50, 50, 50, 50, 450, 50] {
+        tokio::time::sleep(Duration::from_millis(pause)).await;
+        conn.send_str("x").await.unwrap();
+    }
+    let r = conn.read_response(false).await.unwrap();
+    assert_eq!(r.status, 200, "raw head: {}", r.raw_head);
+    assert_eq!(r.body_string(), "xxxxxxxx");
+    ts.stop().await;
+}
+
+#[tokio::test]
+async fn response_timeout_applies_after_the_upload_and_to_a_stuck_upstream() {
+    // Answers too late once the body has arrived.
+    let slow = start_upstream(|_| UpstreamReply::ok("late").delay(Duration::from_secs(5))).await;
+    // Accepts connections but never reads, so a large upload cannot progress.
+    let stuck = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stuck_addr = stuck.local_addr().unwrap();
+    let holder = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((stream, _)) = stuck.accept().await {
+            held.push(stream);
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    for (addr, size) in [(slow.addr, 5), (stuck_addr, 32 * 1024 * 1024)] {
+        let ts = start_server(
+            &proxy_config(
+                addr,
+                "max_body_size = \"64MiB\"",
+                "response_timeout = \"300ms\"",
+            ),
+            dir.path(),
+        )
+        .await;
+        let stream = tokio::net::TcpStream::connect(ts.data_addr())
+            .await
+            .unwrap();
+        let (mut read, mut write) = stream.into_split();
+        let sender = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let head = format!(
+                "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: {size}\r\n\r\n"
+            );
+            let _ = write.write_all(head.as_bytes()).await;
+            let _ = write.write_all(&vec![b'x'; size]).await;
+            // Keep the write half open until the response was read.
+            std::future::pending::<()>().await;
+        });
+        let mut status = [0u8; 12];
+        tokio::time::timeout(Duration::from_secs(4), read.read_exact(&mut status))
+            .await
+            .expect("the response timeout must fire")
+            .unwrap();
+        assert_eq!(&status, b"HTTP/1.1 504", "body size {size}");
+        if addr == stuck_addr {
+            // The abandoned upstream connection is released, which in turn
+            // closes the client connection long before its 60 s idle timeout.
+            let mut rest = Vec::new();
+            let closed =
+                tokio::time::timeout(Duration::from_secs(10), read.read_to_end(&mut rest)).await;
+            assert!(closed.is_ok(), "the stuck upload was never released");
+        }
+        sender.abort();
+        drop(read);
+        ts.stop().await;
+    }
+    holder.abort();
+}
+
+#[tokio::test]
+async fn forwarded_proto_is_kept_only_from_trusted_proxies() {
+    let upstream = start_upstream(|_| UpstreamReply::ok("ok")).await;
+    let dir = tempfile::tempdir().unwrap();
+    for (trusted, sent, expected) in [
+        ("127.0.0.0/8", "X-Forwarded-Proto: https\r\n", "https"),
+        ("127.0.0.0/8", "X-Forwarded-Proto: https, http\r\n", "http"),
+        ("127.0.0.0/8", "X-Forwarded-Proto: gopher\r\n", "http"),
+        ("127.0.0.0/8", "", "http"),
+        ("10.0.0.0/8", "X-Forwarded-Proto: https\r\n", "http"),
+    ] {
+        let cfg = proxy_config(upstream.addr, "", "").replace(
+            "[logging]",
+            &format!("[http]\ntrusted_proxies = [\"{trusted}\"]\n[logging]"),
+        );
+        let ts = start_server(&cfg, dir.path()).await;
+        let raw = format!("GET / HTTP/1.1\r\nHost: localhost\r\n{sent}Connection: close\r\n\r\n");
+        assert_eq!(request(ts.data_addr(), &raw).await.status, 200);
+        assert_eq!(
+            upstream.header("x-forwarded-proto").as_deref(),
+            Some(expected),
+            "trusted {trusted}, sent {sent:?}"
+        );
+        ts.stop().await;
+    }
+}

@@ -13,11 +13,16 @@ NERO is one library crate (`nero`) with thin binaries:
 | `src/config.rs` | Raw TOML shapes (unknown keys denied), P1 rejection, defaults, semantic validation, path resolution/canonicalization, TLS file validation, warnings. Produces a `Config`. |
 | `src/model.rs` | Immutable runtime snapshot types (`Config`, `ServerConfig`, `RouteConfig`, `UpstreamConfig`, `Limits`, `Timeouts`, ...), routing prefix matching, request metadata. |
 | `src/server.rs` | Listener grouping and binding, accept loops, connection semaphore, TLS handshake, HTTP/1 server integration, request dispatch, access rules, header application, metrics/access-log wrappers, admin endpoints, graceful shutdown. |
+| `src/worker.rs` | Worker pool: one single-threaded Tokio runtime per worker thread, round-robin assignment. |
+| `src/fast.rs` | Linux fast path: own HTTP/1.1 loop for bodyless `GET`/`HEAD` requests on plain and TLS connections, `sendfile`, hand-over to hyper. |
+| `src/fast_proxy.rs` | Linux fast path for proxy routes: per-worker upstream pool, response framing, body relay. |
+| `src/file_cache.rs` | Linux per-worker cache of open files and prebuilt response heads. |
 | `src/http_util.rs` | Shared helpers: error/JSON responses, path normalization and percent-decoding, MIME table, host-header checks, CIDR rules, blocked/hop-by-hop header helpers, ETag/conditional/range parsing. |
 | `src/static.rs` | Static route handler: path resolution beneath the root, indexes, directory redirects, SPA fallback, validators, single range, streaming file body. |
 | `src/proxy.rs` | Reverse proxy: per-upstream pooled HTTP/1.1 clients, request/response header rewriting, bounded body wrapper, retries, timeout/error mapping. |
 | `src/tls.rs` | Certificate chain/key loading and validation, rustls server configs per server block, SNI selection, listener TLS config. |
-| `src/timeout_io.rs` | `TimeoutIo` wrapper implementing header-read/body-read/write/idle deadlines, raw-head inspection for ambiguous framing, `408` writing. |
+| `src/timeout_io.rs` | `TimeoutIo` wrapper implementing header-read/body-read/write/idle deadlines, `408` writing. |
+| `src/framing.rs` | Message-boundary scanner that finds ambiguous framing in the raw bytes, including pipelined requests. |
 | `src/metrics.rs` | Atomic counters, connection guard, request IDs, uptime. |
 | `src/logger.rs` | Bounded log queue, writer thread, JSON/text formatting, access-log gating. |
 | `src/bin/nero-bench.rs` | Standalone keep-alive HTTP/1.1 load generator used by `bench/run.sh`; not part of the server. |
@@ -34,8 +39,9 @@ cli::main_entry
   └─ load_config(path)                     config.rs: TOML → validated Config (+ warnings)
        └─ build_* validation, root canonicalization, validate_tls
   └─ Logger::new(logging)                  bounded queue + writer thread (stdout)
-  └─ Tokio multi-thread runtime            worker_threads: auto | N
+  └─ Tokio runtime with one thread          accept loops, admin listener, signals
   └─ server::start(config, logger)
+       ├─ WorkerPool::start(N)             worker_threads: auto | N
        ├─ ProxySet::new(config)            one pooled HTTP/1.1 client per upstream
        ├─ Metrics::new(), Semaphore(max_connections), shutdown watch channel
        ├─ group_listeners(config)          group servers by listen address, config order
@@ -59,13 +65,28 @@ accept
   ├─ try_acquire semaphore permit; if full: write 503, close, count failed
   └─ serve_accepted
        ├─ if TLS listener: handshake with timeout, SNI → server index
-       ├─ hyper http1 serve_connection over TimeoutIo(TcpStream/TlsStream)
+       ├─ fast::serve (Linux)              until a request it does not support
+       └─ hyper http1 serve_connection over TimeoutIo(TcpStream/TlsStream)
        │    limits: max_headers, max_header_size; keep_alive; timer
        └─ per request: handle_data_request (see below)
             └─ response body wrapped by CountingBody:
                  counts bytes, records responses_sent / failed_requests,
                  writes access log, releases IO state, then ends
 ```
+
+Every connection is assigned to one worker and stays there.
+
+### Fast path (Linux)
+
+`fast::serve` parses requests with `httparse` and answers them directly on the socket. It only accepts `GET`/`HEAD`, HTTP/1.1, exactly one `Host`, no body framing headers, `Upgrade`, or `Expect`, and a target of plain URL characters. For static routes the request must also resolve to an existing file and have no `Range`; proxy routes are handled by `fast_proxy`.
+
+Everything else (including every `4xx`, redirect, and SPA fallback) is handed to hyper **before the request is acted on or counted**: `Rewind` replays the bytes that were already read. The connection then stays on the general path. Access rules are not duplicated: both paths use `static_files::locate`, `ServerConfig::select_route`, `ip_denied`, `resolve_client_ip`, and `resolve_scheme`.
+
+- **File cache.** Entries hold the open file (or its bytes up to 32 KiB) and prebuilt `200`/`304` heads. The path is checked with `stat` at most once per millisecond; device, inode, size, mtime, and ctime must match. Full resolution and containment is repeated every second. Files changed within the last 2 seconds are not cached. Entries unused for 15 seconds are closed. Limits: 2048 files and 64 MiB of bodies in total.
+- **Bodies.** Plain connections use `sendfile`. TLS reads 64 KiB at a time from the page cache with `preadv2(RWF_NOWAIT)` and falls back to the blocking pool when the data is not cached or the file system does not support it (for example tmpfs).
+- **Upstream pool.** Idle connections belong to one worker; `max_idle_connections` still bounds the sum over all workers. A pooled connection is checked for closure before use.
+
+### General path
 
 `handle_data_request` (in `server.rs`) is the core:
 
@@ -97,7 +118,7 @@ Hyper's server enforces `limits.max_headers` and `limits.max_header_bytes` on th
 
 ### Static files
 
-`relative_path` removes the route prefix; the result is joined beneath the canonical root. `resolve_under_root` canonicalizes the candidate and checks that it stays inside the root, so symlink escapes are rejected while symlinks that remain inside work. Directories redirect to a trailing slash and try `index` entries; there is no directory listing. A missing file (or index-less directory) may use `fallback` only for `GET`/`HEAD` requests that accept `text/html`. File bodies are streamed with a reusable 64 KiB buffer; range requests seek to the start and reuse the same bounded body. There is no `sendfile`/`io_uring` path.
+`relative_path` removes the route prefix; the result is joined beneath the canonical root. `resolve_under_root` canonicalizes the candidate and checks that it stays inside the root, so symlink escapes are rejected while symlinks that remain inside work. Directories redirect to a trailing slash and try `index` entries; there is no directory listing. A missing file (or index-less directory) may use `fallback` only for `GET`/`HEAD` requests that accept `text/html`. On the general path, files up to 64 KiB are read in one blocking operation and larger ones are streamed with a reusable 64 KiB buffer; range requests seek to the start and reuse the same bounded body. The fast path uses `sendfile`; there is no `io_uring` path.
 
 ### Proxy
 
@@ -128,6 +149,7 @@ The admin listener is a separate plain-HTTP/1.1 accept loop. It serves only `GET
 - `tests/proxy.rs` — forwarding headers, hop-by-hop removal, streaming, retry behavior, upstream failures.
 - `tests/tls_https.rs` — HTTPS serving, SNI selection, 421 on Host/SNI mismatch, ALPN, TLS minimum versions, cert/key mismatch validation.
 - `tests/observability.rs` — logging and metrics/admin behavior.
+- `tests/fast_path.rs` — cache freshness, mixing both paths on one connection, upstream framings, stale pooled connections, shutdown.
 - `tests/cli.rs` — `version`, `check` output/exit codes, `run` + `SIGTERM`.
 
 `src/*.rs` unit tests cover config parsing/validation, path normalization, header globs/rules, range/ETag parsing, TLS selection, and timeout/IO behavior. CI runs fmt, clippy with `-D warnings`, all-target tests, release build, the MSRV check, `cargo deny`, and `cargo audit` (see `.github/workflows/ci.yml`).

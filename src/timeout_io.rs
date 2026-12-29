@@ -23,7 +23,7 @@
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -33,6 +33,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::Notify;
 use tokio::time::{sleep_until, Instant, Sleep};
 
+use crate::framing::FramingScanner;
 use crate::model::Timeouts;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,10 +57,13 @@ pub struct IoState {
     timeouts: Timeouts,
     response_ready: AtomicBool,
     read_timed_out: AtomicBool,
-    ambiguous_framing: AtomicBool,
+    /// Requests handed to the service so far on this connection.
+    requests_started: AtomicU64,
+    /// First request (counted from 1) with ambiguous framing; `u64::MAX` if none.
+    ambiguous_from: AtomicU64,
     body_reading: AtomicBool,
     idle_notify: Notify,
-    /// Largest raw request head the framing scanner will buffer.
+    /// Longest raw header line the framing scanner will buffer.
     header_scan_limit: usize,
 }
 
@@ -87,7 +91,8 @@ impl IoState {
             timeouts: *timeouts,
             response_ready: AtomicBool::new(false),
             read_timed_out: AtomicBool::new(false),
-            ambiguous_framing: AtomicBool::new(false),
+            requests_started: AtomicU64::new(0),
+            ambiguous_from: AtomicU64::new(u64::MAX),
             body_reading: AtomicBool::new(false),
             idle_notify: Notify::new(),
             header_scan_limit: max_header_bytes.saturating_add(4).min(4 * 1024 * 1024),
@@ -103,6 +108,7 @@ impl IoState {
 
     /// Headers for a request have been parsed and the service is starting.
     pub fn request_started(&self) {
+        self.requests_started.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut inner) = self.inner.lock() {
             inner.phase = Phase::Active;
             inner.deadline = None;
@@ -143,16 +149,13 @@ impl IoState {
         self.read_timed_out.load(Ordering::Relaxed)
     }
 
-    /// Headers for the current request carried both `Content-Length` and
-    /// `Transfer-Encoding` (ambiguous framing). Hyper strips one of them from
-    /// the parsed headers, so the raw header block is inspected by the IO layer
-    /// and reported here.
-    pub fn take_ambiguous_framing(&self) -> bool {
-        self.ambiguous_framing.swap(false, Ordering::Relaxed)
-    }
-
-    fn flag_ambiguous_framing(&self) {
-        self.ambiguous_framing.store(true, Ordering::Relaxed);
+    /// True when the current request must be rejected because it, or an earlier
+    /// request on this connection, had ambiguous framing: both
+    /// `Content-Length` and `Transfer-Encoding`. Hyper strips one of them from
+    /// the parsed headers, so the IO layer inspects the raw bytes. Call after
+    /// [`IoState::request_started`].
+    pub fn has_ambiguous_framing(&self) -> bool {
+        self.requests_started.load(Ordering::Relaxed) >= self.ambiguous_from.load(Ordering::Relaxed)
     }
 
     fn set_body_reading(&self, reading: bool) {
@@ -192,34 +195,6 @@ impl IoState {
     }
 }
 
-fn find_crlfcrlf(buf: &[u8]) -> Option<usize> {
-    if buf.len() < 4 {
-        return None;
-    }
-    buf.windows(4).position(|w| w == b"\r\n\r\n")
-}
-
-/// Header name checks on a raw request head for ambiguous framing (HTTP-08).
-fn head_has_ambiguous_framing(head: &[u8]) -> bool {
-    let text = String::from_utf8_lossy(head);
-    let mut has_cl = false;
-    let mut has_te = false;
-    for line in text.split("\r\n").skip(1) {
-        if line.is_empty() {
-            break;
-        }
-        if let Some((name, _)) = line.split_once(':') {
-            let name = name.trim();
-            if name.eq_ignore_ascii_case("content-length") {
-                has_cl = true;
-            } else if name.eq_ignore_ascii_case("transfer-encoding") {
-                has_te = true;
-            }
-        }
-    }
-    has_cl && has_te
-}
-
 /// Wraps an async stream with NERO's connection timeouts. Use with
 /// `hyper_util::rt::TokioIo`.
 pub struct TimeoutIo<S> {
@@ -230,19 +205,20 @@ pub struct TimeoutIo<S> {
     /// `(1, deadline)` for the header phase, `(2, deadline)` for an in-progress
     /// request body read.
     read_armed: Option<(u8, Instant)>,
-    header_buf: Vec<u8>,
+    scanner: FramingScanner,
     write_sleep: Option<Pin<Box<Sleep>>>,
     write_armed: bool,
 }
 
 impl<S> TimeoutIo<S> {
     pub fn new(inner: S, state: Arc<IoState>) -> Self {
+        let scanner = FramingScanner::new(state.header_scan_limit);
         TimeoutIo {
             inner,
             state,
             read_sleep: None,
             read_armed: None,
-            header_buf: Vec::new(),
+            scanner,
             write_sleep: None,
             write_armed: false,
         }
@@ -252,44 +228,32 @@ impl<S> TimeoutIo<S> {
         &self.state
     }
 
-    /// Feed bytes seen on the read path into the header state machine.
+    /// Feed bytes seen on the read path into the framing scanner and the header
+    /// state machine.
     fn observe_read(&mut self, data: &[u8]) {
         if data.is_empty() {
             return;
         }
-        let state = self.state.clone();
-        let Ok(mut inner) = state.inner.lock() else {
+        let heads_before = self.scanner.heads();
+        self.scanner.feed(data);
+        if let Some(request) = self.scanner.ambiguous_from() {
+            self.state.ambiguous_from.store(request, Ordering::Relaxed);
+        }
+        let head_completed = self.scanner.heads() > heads_before;
+
+        let Ok(mut inner) = self.state.inner.lock() else {
             return;
         };
         match inner.phase {
-            Phase::Idle => {
+            Phase::Idle | Phase::Header if head_completed => {
+                inner.phase = Phase::Active;
+                inner.deadline = None;
+            }
+            Phase::Idle if self.scanner.in_partial_head() => {
                 inner.phase = Phase::Header;
-                inner.deadline = Some(Instant::now() + state.timeouts.header_read);
-                self.header_buf.clear();
-                self.header_buf.extend_from_slice(data);
-                self.check_request_head(&mut inner, &state);
+                inner.deadline = Some(Instant::now() + self.state.timeouts.header_read);
             }
-            Phase::Header => {
-                // Bound the scan buffer; oversized heads are rejected by hyper.
-                if self.header_buf.len() < state.header_scan_limit {
-                    let remaining = state.header_scan_limit - self.header_buf.len();
-                    let take = data.len().min(remaining);
-                    self.header_buf.extend_from_slice(&data[..take]);
-                }
-                self.check_request_head(&mut inner, &state);
-            }
-            Phase::Active => {}
-        }
-    }
-
-    fn check_request_head(&mut self, inner: &mut Inner, state: &IoState) {
-        if let Some(pos) = find_crlfcrlf(&self.header_buf) {
-            if head_has_ambiguous_framing(&self.header_buf[..pos + 4]) {
-                state.flag_ambiguous_framing();
-            }
-            self.header_buf.clear();
-            inner.phase = Phase::Active;
-            inner.deadline = None;
+            Phase::Idle | Phase::Header | Phase::Active => {}
         }
     }
 
@@ -366,8 +330,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncRead for TimeoutIo<S> {
                 let after = buf.filled().len();
                 if after > before {
                     this.read_armed = None;
-                    let data = buf.filled()[before..after].to_vec();
-                    this.observe_read(&data);
+                    this.observe_read(&buf.filled()[before..after]);
                 }
                 Poll::Ready(Ok(()))
             }
@@ -680,7 +643,8 @@ mod tests {
         assert!(n > 0);
         let (phase, _) = io.state().phase_and_deadline();
         assert_eq!(phase, Phase::Active);
-        assert!(!state.take_ambiguous_framing());
+        state.request_started();
+        assert!(!state.has_ambiguous_framing());
     }
 
     #[tokio::test]
@@ -715,12 +679,20 @@ mod tests {
         io.observe_read(
             b"POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n",
         );
-        assert!(state.take_ambiguous_framing());
-        assert!(!state.take_ambiguous_framing());
+        state.request_started();
+        assert!(state.has_ambiguous_framing());
         let (_client2, server2) = tokio::io::duplex(1024);
         let state2 = IoState::new(&timeouts(), 16 * 1024);
         let mut io2 = TimeoutIo::new(server2, state2.clone());
         io2.observe_read(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n");
-        assert!(!state2.take_ambiguous_framing());
+        state2.request_started();
+        assert!(!state2.has_ambiguous_framing());
+        // A pipelined head that arrives while the first request is active.
+        io2.observe_read(
+            b"POST / HTTP/1.1\r\nContent-Length: 3\r\nTransfer-Encoding: chunked\r\n\r\n",
+        );
+        assert!(!state2.has_ambiguous_framing());
+        state2.request_started();
+        assert!(state2.has_ambiguous_framing());
     }
 }

@@ -1,6 +1,6 @@
 //! Lock-free runtime counters (PRD §5.12, Tech Design §7).
 
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -8,13 +8,32 @@ use std::time::Instant;
 /// counted; counters persist for the lifetime of the process.
 #[derive(Debug)]
 pub struct Metrics {
-    requests_received: AtomicU64,
-    responses_sent: AtomicU64,
+    /// Counters updated by every request, split so that threads do not compete
+    /// for one cache line.
+    requests: [RequestCounters; SHARDS],
     active_connections: AtomicU64,
     accepted_connections: AtomicU64,
     failed_requests: AtomicU64,
     next_request_id: AtomicU64,
     started: Instant,
+}
+
+const SHARDS: usize = 16;
+
+#[derive(Debug, Default)]
+#[repr(align(64))]
+struct RequestCounters {
+    received: AtomicU64,
+    sent: AtomicU64,
+}
+
+/// The counter shard of the current thread.
+fn shard() -> usize {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    thread_local! {
+        static SHARD: usize = NEXT.fetch_add(1, Ordering::Relaxed) % SHARDS;
+    }
+    SHARD.with(|shard| *shard)
 }
 
 /// A plain snapshot of the counters for the admin API.
@@ -30,8 +49,7 @@ pub struct MetricsSnapshot {
 impl Metrics {
     pub fn new() -> Arc<Self> {
         Arc::new(Metrics {
-            requests_received: AtomicU64::new(0),
-            responses_sent: AtomicU64::new(0),
+            requests: Default::default(),
             active_connections: AtomicU64::new(0),
             accepted_connections: AtomicU64::new(0),
             failed_requests: AtomicU64::new(0),
@@ -41,15 +59,23 @@ impl Metrics {
     }
 
     pub fn requests_received(&self) -> u64 {
-        self.requests_received.load(Ordering::Relaxed)
+        let received = |shard: &RequestCounters| shard.received.load(Ordering::Relaxed);
+        self.requests.iter().map(received).sum()
+    }
+
+    pub fn responses_sent(&self) -> u64 {
+        let sent = |shard: &RequestCounters| shard.sent.load(Ordering::Relaxed);
+        self.requests.iter().map(sent).sum()
     }
 
     pub fn record_request_received(&self) {
-        self.requests_received.fetch_add(1, Ordering::Relaxed);
+        self.requests[shard()]
+            .received
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_response_sent(&self) {
-        self.responses_sent.fetch_add(1, Ordering::Relaxed);
+        self.requests[shard()].sent.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn record_failed_request(&self) {
@@ -89,8 +115,8 @@ impl Metrics {
 
     pub fn snapshot(&self) -> MetricsSnapshot {
         MetricsSnapshot {
-            requests_received: self.requests_received.load(Ordering::Relaxed),
-            responses_sent: self.responses_sent.load(Ordering::Relaxed),
+            requests_received: self.requests_received(),
+            responses_sent: self.responses_sent(),
             active_connections: self.active_connections.load(Ordering::Acquire),
             accepted_connections: self.accepted_connections.load(Ordering::Relaxed),
             failed_requests: self.failed_requests.load(Ordering::Relaxed),

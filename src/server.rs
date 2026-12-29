@@ -11,7 +11,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http::header::{ALLOW, CONTENT_LENGTH, HOST, LOCATION};
+use http::header::{ALLOW, CONNECTION, CONTENT_LENGTH, HOST, LOCATION};
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Version};
 use http_body::Body;
 use http_body_util::BodyExt;
@@ -38,6 +38,7 @@ use crate::proxy::ProxySet;
 use crate::static_files;
 use crate::timeout_io::{IoState, TimeoutIo, WatchBody};
 use crate::tls::{build_listener_tls, ListenerTlsConfig};
+use crate::worker::WorkerPool;
 
 /// Error returned when the server cannot start.
 #[derive(Debug)]
@@ -63,6 +64,8 @@ pub struct RunningServer {
     metrics: Arc<Metrics>,
     logger: Arc<Logger>,
     shutdown_timeout: Duration,
+    /// Keeps the worker runtimes alive until every connection has ended.
+    _workers: Arc<WorkerPool>,
 }
 
 impl RunningServer {
@@ -118,18 +121,19 @@ impl RunningServer {
 }
 
 /// Shared state for all listeners of one server process.
-struct Shared {
-    config: Arc<Config>,
-    metrics: Arc<Metrics>,
-    logger: Arc<Logger>,
-    proxy: Arc<ProxySet>,
+pub(crate) struct Shared {
+    pub(crate) config: Arc<Config>,
+    pub(crate) metrics: Arc<Metrics>,
+    pub(crate) logger: Arc<Logger>,
+    pub(crate) proxy: Arc<ProxySet>,
     semaphore: Arc<Semaphore>,
     shutdown: watch::Receiver<bool>,
+    workers: Arc<WorkerPool>,
 }
 
 /// One bound listen address and the server blocks served on it.
-struct ListenerInfo {
-    servers: Vec<usize>,
+pub(crate) struct ListenerInfo {
+    pub(crate) servers: Vec<usize>,
     tls: Option<Arc<ListenerTlsConfig>>,
 }
 
@@ -174,6 +178,9 @@ pub async fn start(config: Arc<Config>, logger: Arc<Logger>) -> Result<RunningSe
     let metrics = Metrics::new();
     let proxy = Arc::new(ProxySet::new(&config));
     let semaphore = Arc::new(Semaphore::new(config.limits.max_connections.max(1)));
+    let workers = WorkerPool::start(config.runtime.worker_threads.resolve())
+        .map(Arc::new)
+        .map_err(|e| StartError(format!("cannot start worker threads: {e}")))?;
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (admin_stop_tx, admin_stop_rx) = watch::channel(false);
     let shared = Arc::new(Shared {
@@ -183,6 +190,7 @@ pub async fn start(config: Arc<Config>, logger: Arc<Logger>) -> Result<RunningSe
         proxy,
         semaphore,
         shutdown: shutdown_rx,
+        workers: workers.clone(),
     });
 
     let groups = group_listeners(&config);
@@ -296,6 +304,7 @@ pub async fn start(config: Arc<Config>, logger: Arc<Logger>) -> Result<RunningSe
         metrics,
         logger,
         shutdown_timeout: config.runtime.shutdown_timeout,
+        _workers: workers,
     })
 }
 
@@ -372,9 +381,18 @@ async fn data_accept_loop(
                                 let info = info.clone();
                                 let shared_conn = shared.clone();
                                 let shutdown_conn = shared.shutdown.clone();
-                                conns.spawn(async move {
+                                // Move the socket to its worker's runtime.
+                                let stream = match stream.into_std() {
+                                    Ok(stream) => stream,
+                                    Err(_) => continue,
+                                };
+                                let worker = shared.workers.next();
+                                conns.spawn_on(async move {
+                                    let Ok(stream) = tokio::net::TcpStream::from_std(stream) else {
+                                        return;
+                                    };
                                     serve_accepted(stream, peer, info, shared_conn, shutdown_conn, guard, permit).await;
-                                });
+                                }, worker);
                             }
                             Err(_) => {
                                 // Connection limit reached: reply 503 and close.
@@ -509,6 +527,23 @@ async fn serve_accepted(
         };
         match tokio::time::timeout(handshake_timeout, handshake).await {
             Ok(Ok((tls_stream, selected))) => {
+                #[cfg(target_os = "linux")]
+                let tls_stream = match crate::fast::serve(
+                    tls_stream,
+                    peer_ip,
+                    Scheme::Https,
+                    selected,
+                    &info,
+                    &shared,
+                    shutdown.clone(),
+                )
+                .await
+                {
+                    crate::fast::Exit::Closed => return,
+                    crate::fast::Exit::HandOff(stream, read) => {
+                        crate::fast::Rewind::new(read, stream)
+                    }
+                };
                 serve_connection(
                     tls_stream,
                     peer_ip,
@@ -540,6 +575,21 @@ async fn serve_accepted(
             }
         }
     } else {
+        #[cfg(target_os = "linux")]
+        let stream = match crate::fast::serve(
+            stream,
+            peer_ip,
+            Scheme::Http,
+            None,
+            &info,
+            &shared,
+            shutdown.clone(),
+        )
+        .await
+        {
+            crate::fast::Exit::Closed => return,
+            crate::fast::Exit::HandOff(stream, read) => crate::fast::Rewind::new(read, stream),
+        };
         serve_connection(
             stream,
             peer_ip,
@@ -665,6 +715,12 @@ async fn handle_data_request(req: Request<Incoming>, ctx: Arc<ConnCtx>) -> Respo
         req.headers(),
         &ctx.shared.config.http.trusted_proxies,
     );
+    let scheme = resolve_scheme(
+        ctx.peer_ip,
+        req.headers(),
+        &ctx.shared.config.http.trusted_proxies,
+        ctx.scheme,
+    );
     let host_raw = req
         .headers()
         .get(HOST)
@@ -688,6 +744,10 @@ async fn handle_data_request(req: Request<Incoming>, ctx: Arc<ConnCtx>) -> Respo
     let selected_server: Option<usize>;
     let mut selected_route: Option<Arc<RouteConfig>> = None;
     let mut upstream_label = "-".to_string();
+    // Requests that carry both Content-Length and Transfer-Encoding are
+    // rejected (HTTP-08). Hyper strips one of the two headers, so the IO layer
+    // inspects the raw bytes.
+    let ambiguous_framing = ctx.io_state.has_ambiguous_framing();
 
     let resp: Response<ResBody> = 'handle: {
         let server_idx =
@@ -698,17 +758,18 @@ async fn handle_data_request(req: Request<Incoming>, ctx: Arc<ConnCtx>) -> Respo
                         ctx.tls_selected_server
                             .unwrap_or_else(|| ctx.default_server()),
                     );
-                    break 'handle error_response(status);
+                    break 'handle error_response(if ambiguous_framing {
+                        StatusCode::BAD_REQUEST
+                    } else {
+                        status
+                    });
                 }
             };
         selected_server = Some(server_idx);
         let config = &ctx.shared.config;
         let server = &config.servers[server_idx];
 
-        // Reject requests that carried both Content-Length and
-        // Transfer-Encoding (HTTP-08). Hyper strips one of the two headers,
-        // so the IO layer inspects the raw head.
-        if ctx.io_state.take_ambiguous_framing() {
+        if ambiguous_framing {
             break 'handle error_response(StatusCode::BAD_REQUEST);
         }
 
@@ -717,12 +778,14 @@ async fn handle_data_request(req: Request<Incoming>, ctx: Arc<ConnCtx>) -> Respo
             Err(e) => break 'handle error_response(e.status()),
         };
 
-        if server.redirect_to_https && ctx.scheme == Scheme::Http {
-            let host = host_raw
+        if server.redirect_to_https && scheme == Scheme::Http {
+            // The Host port is the HTTP port, so only the name is reused.
+            let host = host_normalized
                 .clone()
                 .or_else(|| server.server_names.first().cloned())
                 .unwrap_or_default();
-            let mut location = format!("https://{host}{raw_path}");
+            let authority = https_authority(&host, server.https_port);
+            let mut location = format!("https://{authority}{raw_path}");
             if let Some(q) = &query {
                 if !q.is_empty() {
                     location.push('?');
@@ -746,7 +809,7 @@ async fn handle_data_request(req: Request<Incoming>, ctx: Arc<ConnCtx>) -> Respo
             query: query.clone(),
             client_ip,
             peer_ip: ctx.peer_ip,
-            scheme: ctx.scheme,
+            scheme,
             host: host_raw.clone(),
             server_index: server_idx,
             request_id,
@@ -815,6 +878,12 @@ async fn handle_data_request(req: Request<Incoming>, ctx: Arc<ConnCtx>) -> Respo
     apply_server_header(resp.headers_mut(), ctx.shared.config.http.server_header);
     if method == Method::HEAD {
         strip_body_for_head(&mut resp);
+    }
+
+    if ambiguous_framing {
+        // Never reuse a connection whose message boundaries are in doubt.
+        resp.headers_mut()
+            .insert(CONNECTION, HeaderValue::from_static("close"));
     }
 
     ctx.io_state.response_ready();
@@ -920,7 +989,7 @@ fn choose_server(
 }
 
 /// Extract the lowercased host name (without port) from a `Host` header.
-fn parse_host_header(value: &str) -> Option<String> {
+pub(crate) fn parse_host_header(value: &str) -> Option<String> {
     let s = value.trim();
     if s.is_empty() || s.len() > 255 {
         return None;
@@ -964,8 +1033,56 @@ fn parse_host_header(value: &str) -> Option<String> {
     Some(host_part.to_ascii_lowercase())
 }
 
+/// Build the authority of an HTTPS redirect from a host name without a port.
+fn https_authority(host: &str, port: u16) -> String {
+    let host = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    if port == 443 {
+        host
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// Resolve the scheme the client used. `X-Forwarded-Proto` is honored only from
+/// trusted proxies, and only when all of its values agree; otherwise the scheme
+/// of this connection is used.
+pub(crate) fn resolve_scheme(
+    peer: IpAddr,
+    headers: &HeaderMap,
+    trusted: &[IpNet],
+    connection: Scheme,
+) -> Scheme {
+    if !trusted.iter().any(|net| net.contains(&peer)) {
+        return connection;
+    }
+    let mut resolved = None;
+    for value in headers.get_all("x-forwarded-proto") {
+        let Ok(text) = value.to_str() else {
+            return connection;
+        };
+        for part in text.split(',').map(str::trim) {
+            let scheme = if part.eq_ignore_ascii_case("https") {
+                Scheme::Https
+            } else if part.eq_ignore_ascii_case("http") {
+                Scheme::Http
+            } else {
+                return connection;
+            };
+            if resolved.is_some_and(|seen| seen != scheme) {
+                return connection;
+            }
+            resolved = Some(scheme);
+        }
+    }
+    resolved.unwrap_or(connection)
+}
+
 /// Resolve the real client IP from trusted proxies only (Tech Design §5.1).
-fn resolve_client_ip(peer: IpAddr, headers: &HeaderMap, trusted: &[IpNet]) -> IpAddr {
+pub(crate) fn resolve_client_ip(peer: IpAddr, headers: &HeaderMap, trusted: &[IpNet]) -> IpAddr {
     if trusted.is_empty() || !trusted.iter().any(|net| net.contains(&peer)) {
         return peer;
     }
@@ -990,6 +1107,33 @@ fn resolve_client_ip(peer: IpAddr, headers: &HeaderMap, trusted: &[IpNet]) -> Ip
 // ---------------------------------------------------------------------------
 // Response body wrappers
 // ---------------------------------------------------------------------------
+
+/// One access-log entry.
+pub(crate) struct AccessRecord<'a> {
+    pub(crate) request_id: u64,
+    pub(crate) client_ip: IpAddr,
+    pub(crate) host: String,
+    pub(crate) method: &'a str,
+    pub(crate) path: String,
+    pub(crate) status: StatusCode,
+    pub(crate) bytes: u64,
+    pub(crate) duration: Duration,
+    pub(crate) upstream: String,
+}
+
+pub(crate) fn log_access(logger: &Logger, record: AccessRecord<'_>) {
+    logger.access(vec![
+        ("request_id", FieldValue::U64(record.request_id)),
+        ("client_ip", FieldValue::from(record.client_ip.to_string())),
+        ("host", FieldValue::from(record.host)),
+        ("method", FieldValue::from(record.method)),
+        ("path", FieldValue::from(record.path)),
+        ("status", FieldValue::U64(record.status.as_u16() as u64)),
+        ("bytes", FieldValue::U64(record.bytes)),
+        ("duration_ms", FieldValue::F64(duration_ms(record.duration))),
+        ("upstream", FieldValue::from(record.upstream)),
+    ]);
+}
 
 /// Streams a response body while counting bytes and recording metrics/access
 /// logs once the body finishes (or the stream is dropped).
@@ -1017,21 +1161,20 @@ impl CountingBody {
         // Building the record allocates several strings, so skip it entirely
         // when access logging is disabled.
         if self.logger.access_log_enabled() {
-            let duration = self.info.started.elapsed();
-            self.logger.access(vec![
-                ("request_id", FieldValue::U64(self.info.request_id)),
-                (
-                    "client_ip",
-                    FieldValue::from(self.info.client_ip.to_string()),
-                ),
-                ("host", FieldValue::from(self.info.host.clone())),
-                ("method", FieldValue::from(self.info.method.as_str())),
-                ("path", FieldValue::from(self.info.path.clone())),
-                ("status", FieldValue::U64(self.status.as_u16() as u64)),
-                ("bytes", FieldValue::U64(self.bytes)),
-                ("duration_ms", FieldValue::F64(duration_ms(duration))),
-                ("upstream", FieldValue::from(self.info.upstream.clone())),
-            ]);
+            log_access(
+                &self.logger,
+                AccessRecord {
+                    request_id: self.info.request_id,
+                    client_ip: self.info.client_ip,
+                    host: self.info.host.clone(),
+                    method: self.info.method.as_str(),
+                    path: self.info.path.clone(),
+                    status: self.status,
+                    bytes: self.bytes,
+                    duration: self.info.started.elapsed(),
+                    upstream: self.info.upstream.clone(),
+                },
+            );
         }
         self.state.response_done();
     }
@@ -1182,8 +1325,11 @@ async fn serve_admin_connection(stream: tokio::net::TcpStream, ctx: AdminConnCtx
         let state = service_state.clone();
         async move {
             state.request_started();
-            let resp = if state.take_ambiguous_framing() {
-                error_response(StatusCode::BAD_REQUEST)
+            let resp = if state.has_ambiguous_framing() {
+                let mut resp = error_response(StatusCode::BAD_REQUEST);
+                resp.headers_mut()
+                    .insert(CONNECTION, HeaderValue::from_static("close"));
+                resp
             } else {
                 handle_admin_request(req, &admin, &state)
             };

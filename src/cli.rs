@@ -89,9 +89,10 @@ fn run_server_command(path: &Path) -> ExitCode {
         );
     }
 
-    let worker_threads = config.runtime.worker_threads.resolve();
+    // Connections run on the workers started by `server::start`; this runtime
+    // only accepts connections and serves the admin listener.
     let runtime = match tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(worker_threads.max(1))
+        .worker_threads(1)
         .enable_all()
         .build()
     {

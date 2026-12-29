@@ -163,6 +163,7 @@ struct RawServer {
     listen: Option<Vec<String>>,
     server_names: Option<Vec<String>>,
     redirect_to_https: Option<bool>,
+    https_port: Option<i64>,
     tls: Option<RawTls>,
     headers: Option<RawHeaders>,
     routes: Option<Vec<RawRoute>>,
@@ -608,6 +609,7 @@ fn build_config(
             listen,
             server_names,
             redirect_to_https,
+            https_port,
             tls,
             headers,
             routes,
@@ -675,6 +677,24 @@ fn build_config(
         }
 
         let redirect = redirect_to_https.unwrap_or(false);
+        if https_port.is_some() && !redirect {
+            return Err(ConfigError::at(
+                format!("{server_location}.https_port"),
+                "https_port is set but redirect_to_https is not true",
+                "add `redirect_to_https = true` to this block or remove `https_port`",
+            ));
+        }
+        let raw_https_port = https_port.unwrap_or(443);
+        let https_port = u16::try_from(raw_https_port)
+            .ok()
+            .filter(|port| *port != 0)
+            .ok_or_else(|| {
+                ConfigError::at(
+                    format!("{server_location}.https_port"),
+                    format!("https_port must be between 1 and 65535 (got {raw_https_port})"),
+                    "set https_port to the public HTTPS port, for example 8443",
+                )
+            })?;
 
         // TLS ---------------------------------------------------------------
         if redirect && tls.is_some() {
@@ -731,6 +751,7 @@ fn build_config(
             listen: listen_addrs,
             server_names,
             redirect_to_https: redirect,
+            https_port,
             tls: tls_config,
             headers,
             routes: route_configs,
@@ -3585,6 +3606,30 @@ response_timeout = "7s"
         assert_eq!(location(&err), "servers[0].tls");
         assert!(!err.problem.is_empty());
         assert!(!err.fix.is_empty());
+    }
+
+    #[test]
+    fn https_port_defaults_to_443_and_is_validated() {
+        let dir = tempfile::tempdir().unwrap();
+        let parse = |extra: &str| {
+            let path = dir.path().join("nero.toml");
+            std::fs::write(
+                &path,
+                format!("config_version = 1\n\n[[servers]]\nlisten = [\"127.0.0.1:8080\"]\nserver_names = [\"localhost\"]\n{extra}\n"),
+            )
+            .unwrap();
+            load_config(&path)
+        };
+        let port = |extra: &str| parse(extra).unwrap().0.servers[0].https_port;
+        assert_eq!(port("redirect_to_https = true"), 443);
+        assert_eq!(port("redirect_to_https = true\nhttps_port = 8443"), 8443);
+        for bad in [
+            "https_port = 8443",
+            "redirect_to_https = true\nhttps_port = 0",
+            "redirect_to_https = true\nhttps_port = 65536",
+        ] {
+            assert_eq!(location(&parse(bad).unwrap_err()), "servers[0].https_port");
+        }
     }
 
     #[test]

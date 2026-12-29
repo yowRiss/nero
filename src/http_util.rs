@@ -57,15 +57,66 @@ pub fn status_text(status: StatusCode) -> String {
     )
 }
 
+/// Write an HTTP/1.1 status line.
+pub fn write_status_line(out: &mut Vec<u8>, status: StatusCode) {
+    out.extend_from_slice(b"HTTP/1.1 ");
+    out.extend_from_slice(status.as_str().as_bytes());
+    out.push(b' ');
+    out.extend_from_slice(status.canonical_reason().unwrap_or("Unknown").as_bytes());
+    out.extend_from_slice(b"\r\n");
+}
+
+/// Write one header line.
+pub fn write_header(out: &mut Vec<u8>, name: &[u8], value: &[u8]) {
+    out.extend_from_slice(name);
+    out.extend_from_slice(b": ");
+    out.extend_from_slice(value);
+    out.extend_from_slice(b"\r\n");
+}
+
+/// Write a status line and all `headers`, without the final blank line.
+pub fn write_head_fields(out: &mut Vec<u8>, status: StatusCode, headers: &HeaderMap) {
+    write_status_line(out, status);
+    for (name, value) in headers {
+        write_header(out, name.as_str().as_bytes(), value.as_bytes());
+    }
+}
+
+/// Write a `Date` header for the current second. The formatted value is reused
+/// within that second.
+pub fn write_date(out: &mut Vec<u8>) {
+    thread_local! {
+        static CACHED: std::cell::RefCell<(u64, String)> =
+            const { std::cell::RefCell::new((0, String::new())) };
+    }
+    let now = SystemTime::now();
+    let second = now.duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    CACHED.with_borrow_mut(|(cached_second, text)| {
+        if *cached_second != second || text.is_empty() {
+            *cached_second = second;
+            *text = httpdate::fmt_http_date(now);
+        }
+        write_header(out, b"date", text.as_bytes());
+    });
+}
+
+/// The HTML body of a generic error page.
+pub fn error_page(status: StatusCode) -> String {
+    let text = status_text(status);
+    format!(
+        "<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>{text}</title></head>\
+         <body><h1>{text}</h1></body></html>\n"
+    )
+}
+
 /// Build a safe, generic error page. It never contains internal paths,
 /// addresses, or stack traces (PRD §7).
 pub fn error_response(status: StatusCode) -> Response<ResBody> {
-    let text = status_text(status);
-    let body = format!(
-        "<!doctype html>\n<html><head><meta charset=\"utf-8\"><title>{text}</title></head>\
-         <body><h1>{text}</h1></body></html>\n"
+    let mut resp = text_response(status, error_page(status));
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        http::HeaderValue::from_static("text/html; charset=utf-8"),
     );
-    let mut resp = text_response(status, body);
     resp.headers_mut()
         .insert(CACHE_CONTROL, http::HeaderValue::from_static("no-store"));
     resp

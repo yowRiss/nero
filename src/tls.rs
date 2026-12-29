@@ -539,6 +539,7 @@ mod tests {
             listen: vec!["127.0.0.1:8443".parse::<SocketAddr>().unwrap()],
             server_names: names.iter().map(|name| (*name).to_string()).collect(),
             redirect_to_https: false,
+            https_port: 443,
             tls: tls.map(Arc::new),
             headers: HeaderOps::default(),
             routes: Vec::new(),

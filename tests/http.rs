@@ -504,3 +504,64 @@ async fn ipv6_listener_serves_requests_when_available() {
     assert_eq!(r.body_string(), "v6");
     running.shutdown().await;
 }
+
+#[tokio::test]
+async fn pipelined_ambiguous_framing_is_rejected_and_closes() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(dir.path(), "index.html", b"ok").await;
+    let ts = start_server(&server_config(""), dir.path()).await;
+
+    let mut conn = connect(ts.data_addr()).await.unwrap();
+    conn.send_str(
+        "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n\
+         POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n\
+         GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    assert_eq!(conn.read_response(false).await.unwrap().status, 200);
+    let rejected = conn.read_response(false).await.unwrap();
+    assert_eq!(rejected.status, 400, "raw head: {}", rejected.raw_head);
+    assert_eq!(rejected.header("connection"), Some("close"));
+    assert!(
+        conn.read_to_end().await.is_empty(),
+        "no request after the rejected one may be answered"
+    );
+    ts.stop().await;
+}
+
+#[tokio::test]
+async fn valid_pipelined_requests_with_bodies_are_all_answered() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(dir.path(), "index.html", b"ok").await;
+    let ts = start_server(&server_config(""), dir.path()).await;
+
+    let mut conn = connect(ts.data_addr()).await.unwrap();
+    conn.send_str(
+        "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\n\r\nhello\
+         POST / HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n3\r\nabc\r\n0\r\n\r\n\
+         GET / HTTP/1.1\r\nHost: localhost\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    for expected in [405, 405, 200] {
+        assert_eq!(conn.read_response(false).await.unwrap().status, expected);
+    }
+    ts.stop().await;
+}
+
+#[tokio::test]
+async fn error_pages_are_served_as_html() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(dir.path(), "index.html", b"ok").await;
+    let ts = start_server(&server_config(""), dir.path()).await;
+    let r = request(
+        ts.data_addr(),
+        "GET /missing HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(r.status, 404);
+    assert!(r.body_string().starts_with("<!doctype html>"));
+    assert_eq!(r.header("content-type"), Some("text/html; charset=utf-8"));
+    ts.stop().await;
+}

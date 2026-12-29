@@ -8,8 +8,8 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -24,8 +24,12 @@ use hyper::body::Incoming;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::client::legacy::Client as LegacyClient;
 use hyper_util::rt::TokioExecutor;
+use tokio::sync::Notify;
+use tokio::time::Instant;
 
 use crate::http_util::{box_body, error_response, remove_hop_by_hop, BoxError, ReqBody, ResBody};
+#[cfg(target_os = "linux")]
+use crate::model::UpstreamConfig;
 use crate::model::{Config, RequestMeta, RouteAction, RouteConfig, Scheme};
 
 const X_FORWARDED_FOR: HeaderName = HeaderName::from_static("x-forwarded-for");
@@ -36,6 +40,8 @@ const FORWARDED: HeaderName = HeaderName::from_static("forwarded");
 /// Per-upstream pooled HTTP/1.1 clients.
 pub struct ProxySet {
     clients: HashMap<String, LegacyClient<HttpConnector, ReqBody>>,
+    /// Idle fast-path connections per upstream, across all workers.
+    idle: HashMap<String, Arc<AtomicUsize>>,
 }
 
 impl ProxySet {
@@ -51,6 +57,11 @@ impl ProxySet {
             connector.set_connect_timeout(Some(upstream.connect_timeout));
             connector.set_nodelay(true);
             connector.enforce_http(true);
+            // A request abandoned after a timeout can leave hyper blocked on
+            // writing its body to an upstream that no longer reads. Let the
+            // kernel drop such connections, or they would never be released.
+            #[cfg(target_os = "linux")]
+            connector.set_tcp_user_timeout(Some(longest_response_timeout(config, upstream)));
 
             let client: LegacyClient<HttpConnector, ReqBody> =
                 LegacyClient::builder(TokioExecutor::new())
@@ -62,7 +73,17 @@ impl ProxySet {
                     .build(connector);
             clients.insert(upstream.name.clone(), client);
         }
-        ProxySet { clients }
+        let idle = config
+            .upstreams
+            .keys()
+            .map(|name| (name.clone(), Arc::default()))
+            .collect();
+        ProxySet { clients, idle }
+    }
+
+    /// Counter that bounds the fast path's idle connections to an upstream.
+    pub fn idle_counter(&self, upstream: &str) -> Option<&Arc<AtomicUsize>> {
+        self.idle.get(upstream)
     }
 
     /// Forward one request to the route's upstream and return the upstream
@@ -111,11 +132,13 @@ impl ProxySet {
         let replayable = is_idempotent_method(&method) && body.size_hint().exact() == Some(0);
         let exceeded = Arc::new(AtomicBool::new(false));
         let saw_frame = Arc::new(AtomicBool::new(false));
+        let progress = Arc::new(UploadProgress::default());
         let limited = LimitedBody::new(
             body,
             route.max_body_size,
             exceeded.clone(),
             saw_frame.clone(),
+            progress.clone(),
         );
         let mut first_body: Option<ReqBody> = Some(box_body(limited));
 
@@ -136,11 +159,18 @@ impl ProxySet {
             *outbound.version_mut() = Version::HTTP_11;
             *outbound.headers_mut() = headers.clone();
 
-            let outcome = tokio::time::timeout(response_timeout, client.request(outbound)).await;
+            // The response timeout covers time spent waiting for the upstream.
+            // Waiting for the client's body is bounded by `body_read_timeout`.
+            progress.touch(false);
+            let outcome = tokio::select! {
+                biased;
+                result = client.request(outbound) => Some(result),
+                () = progress.stalled(response_timeout) => None,
+            };
             let can_retry = replayable && retries_left > 0 && !saw_frame.load(Ordering::SeqCst);
 
             match outcome {
-                Ok(Ok(response)) => {
+                Some(Ok(response)) => {
                     if exceeded.load(Ordering::SeqCst) {
                         return error_response(StatusCode::PAYLOAD_TOO_LARGE);
                     }
@@ -150,7 +180,7 @@ impl ProxySet {
                     }
                     return proxy_response(response, upstream.idle_timeout);
                 }
-                Ok(Err(error)) => {
+                Some(Err(error)) => {
                     if exceeded.load(Ordering::SeqCst) {
                         return error_response(StatusCode::PAYLOAD_TOO_LARGE);
                     }
@@ -172,7 +202,7 @@ impl ProxySet {
                     }
                     return error_response(StatusCode::BAD_GATEWAY);
                 }
-                Err(_elapsed) => {
+                None => {
                     if exceeded.load(Ordering::SeqCst) {
                         return error_response(StatusCode::PAYLOAD_TOO_LARGE);
                     }
@@ -185,6 +215,20 @@ impl ProxySet {
             }
         }
     }
+}
+
+/// The longest response timeout any route may apply to `upstream`.
+#[cfg(target_os = "linux")]
+fn longest_response_timeout(config: &Config, upstream: &UpstreamConfig) -> Duration {
+    config
+        .servers
+        .iter()
+        .flat_map(|server| &server.routes)
+        .filter(|route| {
+            matches!(&route.action, RouteAction::Proxy { upstream: used } if used.name == upstream.name)
+        })
+        .filter_map(|route| route.response_timeout)
+        .fold(upstream.response_timeout, Duration::max)
 }
 
 /// Build the headers sent to the upstream.
@@ -306,6 +350,72 @@ fn empty_req_body() -> ReqBody {
         .boxed_unsync()
 }
 
+/// Tracks who a proxied request is waiting for while its body is uploaded.
+///
+/// The upstream is on the clock except while the proxy waits for more body
+/// bytes from the client, and every body frame restarts that clock. An upload
+/// therefore takes as long as it needs, while an upstream that stops reading or
+/// never answers still hits the response timeout.
+struct UploadProgress {
+    state: Mutex<UploadState>,
+    resumed: Notify,
+}
+
+#[derive(Clone, Copy)]
+struct UploadState {
+    waiting_for_client: bool,
+    since: Instant,
+}
+
+impl Default for UploadProgress {
+    fn default() -> Self {
+        UploadProgress {
+            state: Mutex::new(UploadState {
+                waiting_for_client: false,
+                since: Instant::now(),
+            }),
+            resumed: Notify::new(),
+        }
+    }
+}
+
+impl UploadProgress {
+    fn lock(&self) -> std::sync::MutexGuard<'_, UploadState> {
+        // The state is plain data, so it stays valid if a holder panicked.
+        self.state.lock().unwrap_or_else(|err| err.into_inner())
+    }
+
+    /// Record activity now, and whether the client owes the next bytes.
+    fn touch(&self, waiting_for_client: bool) {
+        let mut state = self.lock();
+        let resumed = state.waiting_for_client && !waiting_for_client;
+        *state = UploadState {
+            waiting_for_client,
+            since: Instant::now(),
+        };
+        drop(state);
+        if resumed {
+            self.resumed.notify_one();
+        }
+    }
+
+    /// Resolves once the upstream has kept the proxy waiting for `timeout`.
+    async fn stalled(&self, timeout: Duration) {
+        loop {
+            let state = *self.lock();
+            if state.waiting_for_client {
+                self.resumed.notified().await;
+                continue;
+            }
+            let deadline = state.since + timeout;
+            if deadline <= Instant::now() {
+                return;
+            }
+            tokio::time::sleep_until(deadline).await;
+        }
+    }
+}
+
 /// Streaming request body limiter.
 ///
 /// Counts data frame bytes and fails once `limit` is exceeded. The inner body's
@@ -317,16 +427,31 @@ struct LimitedBody<B> {
     seen: u64,
     exceeded: Arc<AtomicBool>,
     saw_frame: Arc<AtomicBool>,
+    progress: Arc<UploadProgress>,
+}
+
+impl<B> Drop for LimitedBody<B> {
+    fn drop(&mut self) {
+        // The upload is over; from here only the upstream can be late.
+        self.progress.touch(false);
+    }
 }
 
 impl<B> LimitedBody<B> {
-    fn new(inner: B, limit: u64, exceeded: Arc<AtomicBool>, saw_frame: Arc<AtomicBool>) -> Self {
+    fn new(
+        inner: B,
+        limit: u64,
+        exceeded: Arc<AtomicBool>,
+        saw_frame: Arc<AtomicBool>,
+        progress: Arc<UploadProgress>,
+    ) -> Self {
         LimitedBody {
             inner,
             limit,
             seen: 0,
             exceeded,
             saw_frame,
+            progress,
         }
     }
 }
@@ -344,7 +469,9 @@ where
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         let this = self.get_mut();
-        match Pin::new(&mut this.inner).poll_frame(cx) {
+        let polled = Pin::new(&mut this.inner).poll_frame(cx);
+        this.progress.touch(polled.is_pending());
+        match polled {
             Poll::Ready(Some(Ok(frame))) => {
                 this.saw_frame.store(true, Ordering::SeqCst);
                 if let Some(data) = frame.data_ref() {
@@ -704,7 +831,13 @@ mod tests {
         let exceeded = Arc::new(AtomicBool::new(false));
         let saw_frame = Arc::new(AtomicBool::new(false));
         let body = TestBody::data(&[&b"hello"[..], &b" world"[..]], Some(11));
-        let limited = LimitedBody::new(body, 11, exceeded.clone(), saw_frame.clone());
+        let limited = LimitedBody::new(
+            body,
+            11,
+            exceeded.clone(),
+            saw_frame.clone(),
+            Arc::default(),
+        );
 
         assert_eq!(limited.size_hint().exact(), Some(11));
 
@@ -719,7 +852,8 @@ mod tests {
         let exceeded = Arc::new(AtomicBool::new(false));
         let saw_frame = Arc::new(AtomicBool::new(false));
         let body = TestBody::data(&[&b"hello"[..], &b" world"[..]], None);
-        let limited = LimitedBody::new(body, 8, exceeded.clone(), saw_frame.clone());
+        let limited =
+            LimitedBody::new(body, 8, exceeded.clone(), saw_frame.clone(), Arc::default());
 
         assert!(limited.collect().await.is_err());
         assert!(exceeded.load(Ordering::SeqCst));
@@ -733,7 +867,8 @@ mod tests {
         let mut body = TestBody::data(&[], None);
         body.frames
             .push_back(Err(std::io::Error::other("client body failed").into()));
-        let limited = LimitedBody::new(body, 8, exceeded.clone(), saw_frame.clone());
+        let limited =
+            LimitedBody::new(body, 8, exceeded.clone(), saw_frame.clone(), Arc::default());
 
         assert!(limited.collect().await.is_err());
         assert!(!exceeded.load(Ordering::SeqCst));

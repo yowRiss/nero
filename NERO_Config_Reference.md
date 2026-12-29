@@ -228,6 +228,7 @@ Durations use `ms`, `s`, `m`, or `h`. Sizes use `B`, `KiB`, `MiB`, or `GiB`. All
 | `listen` | list of addresses | required | P0 |
 | `server_names` | list of host names | required | P0 |
 | `redirect_to_https` | boolean | `false` | P0 |
+| `https_port` | integer (1-65535); needs `redirect_to_https = true` | `443` | P0 |
 | `tls.cert` | file path | required if `tls` exists | P0 |
 | `tls.key` | file path | required if `tls` exists | P0 |
 | `tls.min_version` | `"1.2"` or `"1.3"` | `"1.2"` | P0 |

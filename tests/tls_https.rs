@@ -845,3 +845,99 @@ async fn tls_request_get(addr: SocketAddr) -> u16 {
     assert_eq!(resp.body_string(), "ok");
     resp.status
 }
+
+#[tokio::test]
+async fn https_redirect_uses_the_https_port_and_respects_a_tls_terminating_proxy() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(dir.path(), "index.html", b"behind a TLS proxy");
+    for (port_option, expected) in [
+        ("", "https://example.test/a"),
+        ("https_port = 8443", "https://example.test:8443/a"),
+    ] {
+        let config = format!(
+            r#"{header}
+[http]
+trusted_proxies = ["127.0.0.0/8"]
+[[servers]]
+listen = ["127.0.0.1:0"]
+server_names = ["example.test"]
+redirect_to_https = true
+{port_option}
+[[servers.routes]]
+path_prefix = "/"
+root = "."
+"#,
+            header = config_header(false),
+        );
+        let ts = start_server(&config, dir.path()).await;
+        let addr = ts.data_addr();
+        let r = request(
+            addr,
+            "GET /a HTTP/1.1\r\nHost: example.test:8080\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(r.status, 308);
+        assert_eq!(r.header("location"), Some(expected));
+
+        // The client already used HTTPS, so another redirect would loop.
+        let r = request(
+            addr,
+            "GET / HTTP/1.1\r\nHost: example.test\r\nX-Forwarded-Proto: https\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(r.status, 200, "raw head: {}", r.raw_head);
+        ts.stop().await;
+    }
+}
+
+#[tokio::test]
+async fn files_and_proxying_share_one_tls_connection() {
+    let upstream = start_upstream(|_| UpstreamReply::ok("proxied")).await;
+    let dir = tempfile::tempdir().unwrap();
+    let big: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(dir.path().join("big.bin"), &big).unwrap();
+    std::fs::write(dir.path().join("small.txt"), b"small").unwrap();
+    let toml = format!(
+        r#"
+config_version = 1
+[admin]
+enabled = false
+[[upstreams]]
+name = "app"
+targets = ["{}"]
+[[servers]]
+listen = ["127.0.0.1:0"]
+server_names = ["localhost"]
+[servers.tls]
+cert = "{}"
+key = "{}"
+[[servers.routes]]
+path_prefix = "/"
+root = "."
+[[servers.routes]]
+path_prefix = "/api"
+proxy = "app"
+"#,
+        upstream.addr,
+        fixture("localhost.pem").display(),
+        fixture("localhost.key").display()
+    );
+    let ts = start_server(&toml, dir.path()).await;
+    let mut conn = tls_connect(ts.data_addr(), "localhost").await;
+    for _ in 0..2 {
+        assert_eq!(
+            get(&mut conn, "localhost", "/small.txt").await.body,
+            b"small"
+        );
+        assert!(get(&mut conn, "localhost", "/big.bin").await.body == big);
+        assert_eq!(get(&mut conn, "localhost", "/api").await.body, b"proxied");
+        assert_eq!(
+            upstream.header("x-forwarded-proto").as_deref(),
+            Some("https")
+        );
+    }
+    // The general path takes over on the same connection.
+    assert_eq!(get(&mut conn, "localhost", "/missing").await.status, 404);
+    assert_eq!(get(&mut conn, "localhost", "/small.txt").await.status, 200);
+    ts.stop().await;
+}

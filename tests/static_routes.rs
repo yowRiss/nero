@@ -173,7 +173,7 @@ async fn not_found_and_method_not_allowed() {
     assert!(r
         .header("content-type")
         .unwrap_or("")
-        .starts_with("text/plain"));
+        .starts_with("text/html"));
 
     // POST to a static route is 405 with Allow.
     let r = post_with_body(addr, "/hello.txt", "").await;
@@ -1181,5 +1181,65 @@ deny_ips = ["203.0.113.0/24"]
     assert_eq!(r.status, 200, "raw head: {}", r.raw_head);
     assert_eq!(r.body_string(), "hello");
 
+    ts.stop().await;
+}
+
+#[tokio::test]
+async fn overlapping_roots_do_not_share_symlink_permissions() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(dir.path(), "secret.txt", b"SECRET");
+    write_file(dir.path(), "app/index.html", b"app");
+    std::os::unix::fs::symlink("../secret.txt", dir.path().join("app/link.txt")).unwrap();
+    let config = server_config(
+        "",
+        "",
+        r#"
+[[servers.routes]]
+path_prefix = "/"
+root = "app"
+[[servers.routes]]
+path_prefix = "/wide"
+root = "."
+"#,
+    );
+    let ts = start_server(&config, dir.path()).await;
+    let addr = ts.data_addr();
+    assert_eq!(get(addr, "/link.txt").await.status, 403);
+    // The wider root may serve the file, which puts the path in the cache.
+    assert_eq!(get(addr, "/wide/app/link.txt").await.status, 200);
+    assert_eq!(get(addr, "/link.txt").await.status, 403);
+    ts.stop().await;
+}
+
+#[tokio::test]
+async fn replaced_file_is_served_whole_with_a_new_etag() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(dir.path(), "app.js", b"old");
+    let ts = start_server(&simple_config(), dir.path()).await;
+    let addr = ts.data_addr();
+    let old = get(addr, "/app.js").await;
+    assert_eq!(old.body, b"old");
+
+    write_file(dir.path(), "app.js.tmp", b"new and longer");
+    std::fs::rename(dir.path().join("app.js.tmp"), dir.path().join("app.js")).unwrap();
+    let old_etag = old.header("etag").unwrap();
+    let new = get_with(addr, "/app.js", &[("If-None-Match", old_etag)]).await;
+    assert_eq!(new.status, 200);
+    assert_eq!(new.body, b"new and longer");
+    assert_ne!(new.header("etag"), Some(old_etag));
+    let head = request_with_head(addr, &build_request("HEAD", "/app.js", &[]), true).await;
+    assert_eq!(head.header("content-length"), Some("14"));
+    assert_eq!(head.header("etag"), new.header("etag"));
+    ts.stop().await;
+}
+
+#[tokio::test]
+async fn directory_redirect_never_points_at_another_host() {
+    let dir = tempfile::tempdir().unwrap();
+    write_file(dir.path(), "docs/index.html", b"docs");
+    let ts = start_server(&simple_config(), dir.path()).await;
+    let r = get(ts.data_addr(), "//docs?x=1").await;
+    assert_eq!(r.status, 301);
+    assert_eq!(r.header("location"), Some("/docs/?x=1"));
     ts.stop().await;
 }
