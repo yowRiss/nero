@@ -652,7 +652,7 @@ async fn serve_connection<S>(
         conn.as_mut().graceful_shutdown();
     }
     let idle_timeout = shared.config.timeouts.keep_alive_idle;
-    let mut idle_sleep = Box::pin(tokio::time::sleep(idle_timeout));
+    let mut idle_sleep = std::pin::pin!(tokio::time::sleep(idle_timeout));
     loop {
         tokio::select! {
             res = conn.as_mut() => {
@@ -1352,7 +1352,7 @@ async fn serve_admin_connection(stream: tokio::net::TcpStream, ctx: AdminConnCtx
     let conn = builder.serve_connection(io, service);
     tokio::pin!(conn);
     let idle_timeout = admin.config.timeouts.keep_alive_idle;
-    let mut idle_sleep = Box::pin(tokio::time::sleep(idle_timeout));
+    let mut idle_sleep = std::pin::pin!(tokio::time::sleep(idle_timeout));
     loop {
         tokio::select! {
             res = conn.as_mut() => {
