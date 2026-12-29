@@ -5,11 +5,13 @@
 //! not apply configured response headers or the `Server` header; the server
 //! core adds those after the handler returns.
 
+use std::collections::HashMap;
 use std::io::{self, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
+use std::sync::{Mutex, OnceLock};
 use std::task::{Context, Poll};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use http::header::{
@@ -125,10 +127,59 @@ pub async fn handle_static(
 // Path resolution
 // ---------------------------------------------------------------------------
 
+/// A resolved regular file kept briefly so repeat requests skip the
+/// canonicalize/stat round-trips (each of which is a blocking-pool hop).
+#[derive(Clone)]
+struct CachedFile {
+    canonical: PathBuf,
+    metadata: FileMetadata,
+    checked: Instant,
+}
+
+/// The subset of file metadata the static handler needs.
+#[derive(Clone, Copy)]
+struct FileMetadata {
+    len: u64,
+    modified: SystemTime,
+}
+
+/// Per-process cache of resolved static files. Entries live for
+/// [`CACHE_TTL`] and the map is bounded to [`CACHE_CAPACITY`] entries, so
+/// neither memory nor staleness grows without bound.
+static FILE_CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedFile>>> = OnceLock::new();
+
+const CACHE_TTL: Duration = Duration::from_secs(1);
+const CACHE_CAPACITY: usize = 4096;
+
+fn file_cache() -> &'static Mutex<HashMap<PathBuf, CachedFile>> {
+    FILE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cache_lookup(candidate: &Path) -> Option<CachedFile> {
+    let mut cache = file_cache().lock().ok()?;
+    match cache.get(candidate) {
+        Some(entry) if entry.checked.elapsed() < CACHE_TTL => Some(entry.clone()),
+        Some(_) => {
+            cache.remove(candidate);
+            None
+        }
+        None => None,
+    }
+}
+
+fn cache_store(candidate: &Path, entry: CachedFile) {
+    if let Ok(mut cache) = file_cache().lock() {
+        if cache.len() >= CACHE_CAPACITY {
+            cache.clear();
+        }
+        cache.insert(candidate.to_path_buf(), entry);
+    }
+}
+
 /// Outcome of resolving a candidate path beneath the document root.
 enum Resolution {
     /// A regular file inside the root with its metadata.
-    File(PathBuf, std::fs::Metadata),
+    File(PathBuf, FileMetadata),
     /// A directory inside the root.
     Directory(PathBuf),
     /// The path does not exist (or is not a regular file/directory).
@@ -173,7 +224,15 @@ fn resolution_for_error(err: &io::Error) -> Resolution {
 }
 
 /// Canonicalize `candidate`, verify it stays beneath `root`, and classify it.
+///
+/// Regular files are cached for [`CACHE_TTL`] to keep the hot path to one
+/// blocking-pool hop (the actual file open). The cache never widens the
+/// containment check: entries are only stored after canonicalization and the
+/// `starts_with(root)` test succeed.
 async fn resolve_under_root(candidate: &Path, root: &Path) -> Resolution {
+    if let Some(entry) = cache_lookup(candidate) {
+        return Resolution::File(entry.canonical, entry.metadata);
+    }
     let canonical = match tokio::fs::canonicalize(candidate).await {
         Ok(path) => path,
         Err(err) => return resolution_for_error(&err),
@@ -185,7 +244,21 @@ async fn resolve_under_root(candidate: &Path, root: &Path) -> Resolution {
     }
     match tokio::fs::metadata(&canonical).await {
         Ok(metadata) if metadata.is_dir() => Resolution::Directory(canonical),
-        Ok(metadata) if metadata.is_file() => Resolution::File(canonical, metadata),
+        Ok(metadata) if metadata.is_file() => {
+            let file = FileMetadata {
+                len: metadata.len(),
+                modified: file_modified(&metadata),
+            };
+            cache_store(
+                candidate,
+                CachedFile {
+                    canonical: canonical.clone(),
+                    metadata: file,
+                    checked: Instant::now(),
+                },
+            );
+            Resolution::File(canonical, file)
+        }
         Ok(_) => Resolution::Missing,
         Err(err) => resolution_for_error(&err),
     }
@@ -346,12 +419,12 @@ async fn serve_file(
     req_headers: &HeaderMap,
     config: &Config,
     canonical: &Path,
-    metadata: &std::fs::Metadata,
+    metadata: &FileMetadata,
     mime_name: &str,
 ) -> Response<ResBody> {
     let is_head = meta.method == Method::HEAD;
-    let len = metadata.len();
-    let modified = file_modified(metadata);
+    let len = metadata.len;
+    let modified = metadata.modified;
     let etag = make_etag(modified, len);
     let last_modified = httpdate::fmt_http_date(modified);
 
