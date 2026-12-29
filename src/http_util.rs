@@ -1,6 +1,7 @@
 //! Small, dependency-light HTTP helpers shared by the server core, the static
 //! file handler, and the reverse proxy.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -373,21 +374,28 @@ pub fn builtin_mime(ext: &str) -> Option<&'static str> {
 }
 
 /// Determine the content type for a file path using config overrides first.
-pub fn mime_for_path(path: &str, overrides: &HashMap<String, String>) -> String {
+///
+/// Returns a borrowed/static string whenever possible so the hot path does not
+/// allocate for every request.
+pub fn mime_for_path<'a>(path: &str, overrides: &'a HashMap<String, String>) -> Cow<'a, str> {
     let file_name = path.rsplit('/').next().unwrap_or(path);
-    let ext = file_name
-        .rsplit_once('.')
-        .map(|(_, e)| e.to_ascii_lowercase())
-        .unwrap_or_default();
+    let Some((_, ext)) = file_name.rsplit_once('.') else {
+        return Cow::Borrowed("application/octet-stream");
+    };
     if ext.is_empty() {
-        return "application/octet-stream".to_string();
+        return Cow::Borrowed("application/octet-stream");
     }
-    if let Some(t) = overrides.get(&ext) {
-        return t.clone();
+    if ext.bytes().any(|b| b.is_ascii_uppercase()) {
+        let lower = ext.to_ascii_lowercase();
+        if let Some(t) = overrides.get(&lower) {
+            return Cow::Borrowed(t.as_str());
+        }
+        return Cow::Borrowed(builtin_mime(&lower).unwrap_or("application/octet-stream"));
     }
-    builtin_mime(&ext)
-        .unwrap_or("application/octet-stream")
-        .to_string()
+    if let Some(t) = overrides.get(ext) {
+        return Cow::Borrowed(t.as_str());
+    }
+    Cow::Borrowed(builtin_mime(ext).unwrap_or("application/octet-stream"))
 }
 
 // ---------------------------------------------------------------------------
@@ -539,8 +547,13 @@ pub fn range_not_satisfiable(len: u64) -> Response<ResBody> {
 
 /// Default `Server` header value.
 pub fn server_header_value() -> http::HeaderValue {
-    http::HeaderValue::from_str(&format!("nero/{}", crate::model::VERSION))
-        .unwrap_or_else(|_| http::HeaderValue::from_static("nero"))
+    static SERVER_VALUE: std::sync::OnceLock<http::HeaderValue> = std::sync::OnceLock::new();
+    SERVER_VALUE
+        .get_or_init(|| {
+            http::HeaderValue::from_str(&format!("nero/{}", crate::model::VERSION))
+                .unwrap_or_else(|_| http::HeaderValue::from_static("nero"))
+        })
+        .clone()
 }
 
 /// Remove or replace the `Server` header according to `http.server_header`.

@@ -1014,21 +1014,25 @@ impl CountingBody {
         if count_response {
             self.metrics.record_response_sent();
         }
-        let duration = self.info.started.elapsed();
-        self.logger.access(vec![
-            ("request_id", FieldValue::U64(self.info.request_id)),
-            (
-                "client_ip",
-                FieldValue::from(self.info.client_ip.to_string()),
-            ),
-            ("host", FieldValue::from(self.info.host.clone())),
-            ("method", FieldValue::from(self.info.method.as_str())),
-            ("path", FieldValue::from(self.info.path.clone())),
-            ("status", FieldValue::U64(self.status.as_u16() as u64)),
-            ("bytes", FieldValue::U64(self.bytes)),
-            ("duration_ms", FieldValue::F64(duration_ms(duration))),
-            ("upstream", FieldValue::from(self.info.upstream.clone())),
-        ]);
+        // Building the record allocates several strings, so skip it entirely
+        // when access logging is disabled.
+        if self.logger.access_log_enabled() {
+            let duration = self.info.started.elapsed();
+            self.logger.access(vec![
+                ("request_id", FieldValue::U64(self.info.request_id)),
+                (
+                    "client_ip",
+                    FieldValue::from(self.info.client_ip.to_string()),
+                ),
+                ("host", FieldValue::from(self.info.host.clone())),
+                ("method", FieldValue::from(self.info.method.as_str())),
+                ("path", FieldValue::from(self.info.path.clone())),
+                ("status", FieldValue::U64(self.status.as_u16() as u64)),
+                ("bytes", FieldValue::U64(self.bytes)),
+                ("duration_ms", FieldValue::F64(duration_ms(duration))),
+                ("upstream", FieldValue::from(self.info.upstream.clone())),
+            ]);
+        }
         self.state.response_done();
     }
 }

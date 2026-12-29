@@ -471,7 +471,7 @@ async fn serve_file(
     {
         let headers = resp.headers_mut();
         let content_type = mime_for_path(mime_name, &config.http.mime_types);
-        if !insert_str(headers, CONTENT_TYPE, &content_type) {
+        if !insert_str(headers, CONTENT_TYPE, content_type.as_ref()) {
             headers.insert(
                 CONTENT_TYPE,
                 HeaderValue::from_static("application/octet-stream"),
