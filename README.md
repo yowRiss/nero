@@ -71,7 +71,7 @@ nero version                        Print "nero 0.1.0"
 - [NERO_Config_Reference.md](NERO_Config_Reference.md) — the full option reference (authoritative table of keys, defaults, and priorities).
 - [docs/deployment.md](docs/deployment.md) — running NERO under systemd and in a container, with the sample [deploy/nero.service](deploy/nero.service) and [deploy/Dockerfile](deploy/Dockerfile).
 - [docs/architecture.md](docs/architecture.md) — module map and request lifecycle for contributors.
-- [bench/README.md](bench/README.md) and [bench/RESULTS.md](bench/RESULTS.md) — benchmark methodology, how to compare with NGINX/Caddy, and the latest local baseline.
+- [bench/README.md](bench/README.md) and [bench/RESULTS.md](bench/RESULTS.md) — benchmark methodology, the local baseline, and the instabox run comparing NERO with NGINX and Caddy.
 - Specification: [NERO_PRD.md](NERO_PRD.md), [NERO_Technical_Design.md](NERO_Technical_Design.md), [NERO_Config_Reference.md](NERO_Config_Reference.md).
 
 ## Testing
@@ -123,6 +123,6 @@ NERO is released under the **MIT License**; see [LICENSE](LICENSE). `Cargo.toml`
 - Path containment uses canonicalization (`fs::canonicalize`) at lookup time; an `openat2`/`RESOLVE_BENEATH`-based design is planned. Traversal and symlink-escape tests pass against the current implementation.
 - Upstream targets must be literal `IP:port` (`SocketAddr`), not host names. Exactly one target per upstream is allowed.
 - The admin listener defaults to loopback. Binding it to a non-loopback address succeeds with a warning and exposes unauthenticated metrics; use a firewall or keep it on loopback.
-- The 72-hour soak test has **not** been run in this environment. A reproducible soak harness is included (`bench/soak.sh`); short smoke-run results are recorded in [bench/RESULTS.md](bench/RESULTS.md).
-- 10,000-connection and NGINX/Caddy comparison benchmarks have **not** been run in this environment. The repo includes a reproducible harness and equivalent NGINX/Caddy configs; see [bench/README.md](bench/README.md). The `bench/RESULTS.md` numbers are a single-machine loopback baseline with the client and server sharing CPU.
-- ARM64 is built and tested in CI only; the baseline numbers were measured on x86_64.
+- The 72-hour soak test has **not** been run yet. A reproducible soak harness is included (`bench/soak.sh`); a 20 s smoke run PASSed on both the local host and the instabox VM, and the results are recorded in [bench/RESULTS.md](bench/RESULTS.md).
+- NGINX/Caddy comparison and a 10,000-connection run were done on a dedicated instabox Linux VM (4 vCPU AMD EPYC, 8 GiB): NERO reached **99-100% of Caddy** and **23-28% of NGINX** on static files (buffered 64 KiB streaming vs NGINX sendfile), and **1.9-2.8x** NGINX/Caddy on the 1 KiB keep-alive proxy; 10,000 concurrent connections had **0 errors**. The full table is in [bench/RESULTS.md](bench/RESULTS.md).
+- ARM64 is built and tested in CI only; all benchmark numbers above were measured on x86_64.

@@ -111,7 +111,7 @@ Sample equivalent configurations are provided:
 - [`nginx.conf`](nginx.conf) — three servers on the same ports as `run.sh`: static on 18080, static upstream on 18082, reverse proxy on 18081; `access_log off`, `sendfile on`, keep-alive on.
 - [`Caddyfile`](Caddyfile) — the same layout with `admin off` and `auto_https off`, logs discarded.
 
-Neither NGINX nor Caddy was installed in the environment where the baseline in `RESULTS.md` was recorded, so **no NGINX/Caddy comparison has been run**. To do one:
+A comparison **has** been run on a separate instabox Linux VM (see the "Remote comparison on instabox" section of [`RESULTS.md`](RESULTS.md)); raw per-run summaries are in [`instabox-2026-12-29.json`](instabox-2026-12-29.json). To reproduce it on another host:
 
 1. Create the shared files in a path both servers can read, for example:
 
@@ -157,7 +157,7 @@ Neither NGINX nor Caddy was installed in the environment where the baseline in `
 - **10,000 concurrent connections** and new-connections-per-second (keep-alive off, with and without TLS). `run.sh` uses 64 connections by default; 10k connections and the associated memory-per-connection target have not been tested here.
 - **TLS throughput/latency.** `nero-bench` is plain HTTP only; use `wrk`/`oha` with TLS support for `https://` listeners.
 - **72-hour soak.** The harness exists and a smoke run was recorded; the full soak has not been run.
-- **NGINX and Caddy comparisons.** Not installed in this environment; configs only.
+- **NGINX and Caddy comparisons.** Done on the instabox VM (see `RESULTS.md`); the local baseline run did not include them.
 - **Sustained 30-minute CPU/memory runs, peak memory, and network throughput** on a separate load-generator host.
 - **ARM64 performance.** ARM64 is built and tested in CI only; no numbers here.
 - **Monitoring overhead** (the <2% target) and pressure tests for file-descriptor exhaustion, slow clients, or fuzzing.

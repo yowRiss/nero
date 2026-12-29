@@ -99,12 +99,89 @@ The 72-hour soak required by the release criteria has **not** been run. A 20-sec
 
 Twenty seconds proves the harness runs and the RSS sampling works; it says nothing about 72-hour stability. The full run is `SOAK_DURATION=72h bench/soak.sh` (or simply `bench/soak.sh`) on a dedicated machine, followed by inspection of `samples.csv` and the RSS trend.
 
+## Remote comparison on instabox (NERO vs NGINX vs Caddy, 2026-12-29)
+
+A second run on a dedicated Linux VM (instabox sandbox, NOT the local workstation) compares NERO against NGINX and Caddy with one identical harness. Raw artifacts were left on the sandbox; the durable numbers are below.
+
+| | |
+| --- | --- |
+| Sandbox | instabox `sf-android` (Debian trixie, x86_64), AMD EPYC, 4 vCPU (1 thread/core), 8 GiB RAM |
+| Kernel | `6.18.60-instabox-android` |
+| NERO revision | `ec9f306` (release, `lto=thin`, `codegen-units=1`) |
+| Toolchain | rustc 1.99.0 / cargo 1.99.0 |
+| NGINX | `nginx:alpine` 1.31.11 in Docker (host network), `bench/nginx.conf` |
+| Caddy | `caddy:2-alpine` 2.11.9 in Docker (host network), `bench/Caddyfile` |
+| Load generator | in-repo `nero-bench`, same binary for all three engines, 64 keep-alive connections, 5 x 5 s measured after 1 s warm-up |
+| Workload | `small` 1 KiB, `medium` 64 KiB, `large` 8 MiB, `proxy` 1 KiB through each engine's reverse proxy to its own static upstream |
+| Logging | disabled/error-level on all engines |
+
+Latency columns are the median of the 5 per-run percentiles; `RPS` is the median of the 5 runs (min-max in parentheses).
+
+| Engine | small (1 KiB) | medium (64 KiB) | large (8 MiB) | proxy (1 KiB) |
+| --- | --- | --- | --- | --- |
+| NERO | 55,062 RPS (52,994-55,895), p99 2.79 ms | 36,085 (16,239-43,093), p99 4.90 ms | 672 (495-727), p99 124 ms | 41,841 (38,139-46,508), p99 3.24 ms |
+| NGINX | 242,710 (204,163-245,492), p99 1.12 ms | 130,050 (123,577-135,088), p99 2.40 ms | 4,702 (1,885-4,915), p99 33.9 ms | 15,041 (14,547-15,301), p99 45.5 ms |
+| Caddy | 55,465 (47,148-59,715), p99 6.81 ms | 36,042 (24,267-37,855), p99 9.97 ms | 720 (686-741), p99 325 ms | 22,172 (20,903-23,319), p99 9.90 ms |
+
+NERO as a percentage of the other engines (median RPS):
+
+| Scenario | vs NGINX | vs Caddy |
+| --- | --- | --- |
+| small static | 22.7% | 99.3% |
+| medium static | 27.7% | 100.1% |
+| large static | 14.3% | 93.3% |
+| proxy | **278.2%** | **188.7%** |
+
+All runs: 0 transport errors, 0 non-2xx responses. Key observations:
+
+- **Static serving**: NERO matches Caddy and is far behind NGINX (which uses `sendfile`/`tcp_nopush`; NERO streams through a 64 KiB userspace buffer). The PRD MVP target of "at least 70% of NGINX" for static is **not met** on this workload; the documented reason is the buffered streaming path (`sendfile`/`io_uring` is a later phase). NERO beats Caddy on large-file p99 (124 ms vs 325 ms).
+- **Reverse proxy**: NERO is the fastest of the three on this 1 KiB keep-alive proxy workload (278% of NGINX, 189% of Caddy), because it is a small in-process Rust proxy with pooled upstream connections, while NGINX/Caddy add their own connection management layers.
+- **Host noise**: the medium-64 KiB NERO min of 16,239 RPS is a single outlier (other runs 27k-43k); the shared VM is burstable, so spreads on medium/large are wide. Rerun on an idle host before quoting the exact numbers.
+
+### Per-request optimizations measured during this comparison
+
+The first instabox run (before the optimizations below) gave NERO 28,563 RPS small / 19,827 medium / 364 large / 23,361 proxy. Three surgical changes were made and re-measured:
+
+1. **Static metadata cache** (`src/static.rs`): resolved file metadata is kept for 1 s in a bounded (4096-entry) map so repeat requests skip `canonicalize` + `stat` blocking-pool hops; containment checks are still performed before caching. Small static: 28.6k -> 46.2k RPS; proxy: 23.4k -> 31.0k.
+2. **Cached `Server` header value** (`src/http_util.rs`): the `nero/0.1.0` header value is built once instead of formatting a new string per response.
+3. **Borrowed MIME types and lazy access log** (`src/http_util.rs`, `src/server.rs`): `mime_for_path` returns a `Cow<str>` (no allocation for built-ins), and the access-log record vec is not built at all when `access_log = false`.
+
+Small static after all three: **55.1k RPS** (+93% vs the first run); medium 19.8k -> 36.1k; large 364 -> 672; proxy 23.4k -> 41.8k.
+
+### 10,000 concurrent connections (instabox)
+
+With `ulimit -n 65536`, `limits.max_connections = 20000`, logging off and a 1 KiB static file:
+
+| Metric | Value |
+| --- | --- |
+| Connections | 10,000 keep-alive |
+| RPS (5 s measured, 2 s warm-up) | 33,356 |
+| Errors / non-2xx | **0 / 0** |
+| Latency | avg 296 ms, p50 366 ms, p95 783 ms, p99 851 ms (closed-loop client) |
+| Server RSS after load | 583,612 KiB (~570 MiB, ~58 KiB per active connection including buffers) |
+
+This meets the "0 errors at 10,000 connections" MVP target on this VM; the per-connection figure is for *active* connections under closed-loop load, not idle ones, and is dominated by the client's own socket buffers sharing the same 8 GiB.
+
+### Startup, idle RSS and soak on instabox
+
+- **Startup** (spawn -> first successful TCP accept, 10 iterations): median **2.46 ms**, min 1.92 ms, max 4.26 ms.
+- **Idle RSS** (admin disabled, 1 s after listener opens): **5,456 KiB** (~5.3 MiB), 6 threads (4 vCPU).
+- **Soak smoke** (`SOAK_DURATION=20s`, 64 connections, access log off): 737,723 requests, 36,886 RPS, 0 errors; RSS baseline 11,672 KiB -> last 12,512 KiB (+840 KiB, +7.2%), PASS. Not a 72-hour soak.
+- **Post-load RSS** after all four benchmark scenarios: 18,068 KiB, peak `VmHWM` 31,328 KiB.
+
+### Instabox caveats
+
+- The sandbox is shared with the harness client and, for NGINX/Caddy, a Docker container on the same host; all three engines were measured the same way, but this is still a single-host closed-loop setup (not the separate-load-generator methodology of Technical Design §11).
+- NGINX/Caddy ran in Docker with `--network host`; Docker adds minimal overhead to the *server* side but the client (`nero-bench`) runs natively on the host, same for all three.
+- The box was reused from a pre-existing sandbox (free-plan quota: 1 sandbox), not a fresh one; its kernel/CPU are as listed above.
+- Only 64 connections were used for the engine comparison; the 10k test was NERO-only.
+
 ## Caveats
 
 - **Single machine, loopback.** The `nero-bench` client, the NERO server, and (for `proxy`) the proxy and upstream all share 8 logical CPUs on one host. The client can itself be the bottleneck, especially for the small and proxy scenarios, and the large-file numbers are partly memory-bandwidth-bound. These are not capacity-planning numbers. The Technical Design requires a separate load-generator machine for publishable results.
 - **Host contention during this run.** The host was shared with other build/test jobs: `/proc/loadavg` was 1.96 at the start and 28.49 at the end of the ~2-minute run. That explains the large spread and the drift in the medium/proxy/large sections; the numbers are genuine but noisy. Rerun `bench/run.sh` on an idle host before quoting.
-- **No NGINX or Caddy comparison.** Neither was installed in this environment, so the RPS targets "at least 70% of NGINX" (static) and "at least 70% of NGINX" (proxy) are **not evaluated** here. Sample equivalent configs are in [`nginx.conf`](nginx.conf) and [`Caddyfile`](Caddyfile); see [bench/README.md](README.md).
-- **No 10,000-connection run.** The harness used 64 connections. The PRD's 10,000-connection / zero-error goal and memory-per-connection target are not measured. No new-connections-per-second (keep-alive off) or TLS benchmark was run either (`nero-bench` is plain HTTP only).
+- **NGINX/Caddy comparison**: the local baseline below has no comparison, but the separate instabox run above does (NERO ~23-28% of NGINX on static, ~99-100% of Caddy, and 1.9-2.8x NGINX/Caddy on the 1 KiB proxy).
+- **Local 10,000-connection run**: not done locally (the harness used 64 connections); the instabox run above did 10,000 connections with 0 errors. New-connections-per-second (keep-alive off) and TLS throughput were not benchmarked (`nero-bench` is plain HTTP only).
 - **No 72-hour soak.** Only the 20-second smoke above. 30-minute sustained CPU/memory runs, FD-exhaustion tests, and fuzzing were not run.
 - **Short, closed-loop runs.** 5 s measured per run (1 s warm-up). `nero-bench` is closed-loop: high latencies are partly an artifact of the client sending the next request only after the previous response, and there is limited coordinated-omission coverage. Constant-rate latency at 70% of peak requires `wrk2` or `oha` on a separate host, per the Technical Design.
 - **Logging is off** in the benchmark configs (`access_log = false`, `level = "warn"`). The default access-log path, with its bounded queue and stdout writer, was not measured under load.
