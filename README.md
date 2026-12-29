@@ -1,84 +1,45 @@
+<div align="center">
+
 # NERO
+
+**A small, fast web server in Rust.**<br>
+Static files, reverse proxy, and TLS, controlled by one TOML file.
 
 [![CI](https://github.com/yowRiss/nero/actions/workflows/ci.yml/badge.svg)](https://github.com/yowRiss/nero/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](#building-from-source)
+[![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](#build-and-test)
 [![Version 0.1.0](https://img.shields.io/badge/version-0.1.0-success.svg)](Cargo.toml)
 
-**A small, fast, predictable web server engine in Rust — static files, reverse
-proxying, and TLS termination controlled by one TOML file.**
+[Quick start](#quick-start) ·
+[Features](#features) ·
+[Performance](#performance) ·
+[Configuration](#configuration) ·
+[Documentation](#documentation) ·
+[Roadmap](#roadmap)
 
-NERO is inspired by production servers such as NGINX, but it does not aim for
-feature parity. It aims to do a small set of things efficiently and predictably,
-for self-hosted and small-to-medium deployments. When goals conflict, NERO
-prefers **security**, **protocol correctness**, **reliability**, **performance**,
-**simplicity**, and then **feature breadth**.
+</div>
 
-> **Status:** 0.1.0 (MVP). All P0 requirements from the [PRD](NERO_PRD.md) are
-> implemented and covered by 187 automated tests. P1 features belong to 0.2.0
-> and are rejected by the validator with an explicit "not supported in 0.1.0"
-> error — there is no silent fallback or partial support.
+---
 
-## Contents
+NERO is for self-hosted and small-to-medium deployments that need a few things
+done well rather than every feature of NGINX.
 
-- [Why NERO](#why-nero)
-- [Feature overview](#feature-overview)
-- [Quick start](#quick-start)
-- [Configuration example](#configuration-example)
-- [CLI](#cli)
-- [Performance](#performance)
-- [Architecture](#architecture)
-- [Documentation](#documentation)
-- [Building from source](#building-from-source)
-- [Testing and CI](#testing-and-ci)
-- [Deployment](#deployment)
-- [Roadmap](#roadmap)
-- [Security](#security)
-- [License](#license)
+- **Fast.** 111–148% of NGINX's throughput in six of seven measured scenarios,
+  and level in the seventh. See [the numbers and their limits](#performance).
+- **Safe by default.** No `unsafe` code. Ambiguous requests, path traversal, and
+  symlink escapes are rejected.
+- **Hard to misconfigure.** `nero check` finds unknown keys, bad values, missing
+  files, and mismatched certificates before startup, and suggests a fix.
+- **Light.** About 6 MiB of memory when idle, and a single executable.
 
-## Why NERO
-
-- **One file, fully validated.** Every behavior lives in `nero.toml`. Unknown
-  keys, bad types, invalid CIDRs, blocked headers, missing roots, and
-  certificate/key mismatches fail before startup, with the location, the
-  problem, and a suggested fix. `nero check` validates without starting.
-- **Bounded by design.** Connections, headers, bodies, retry counts, log queues,
-  and the static-file metadata cache all have fixed limits. Bodies stream in
-  both directions; nothing is buffered in full.
-- **Correct before fast.** Ambiguous request framing is rejected with `400`,
-  traversal and symlink escapes are denied, forwarded headers are trusted only
-  from configured proxies, and `Authorization`/`Cookie` never reach the logs.
-- **Quiet by default.** Monitoring lives on a separate admin listener on
-  loopback; the `Server` header can be removed; error pages are generic.
-- **Small footprint.** Idle RSS is ~5.5 MiB, startup is ~2.5 ms, and the
-  release binary is a single self-contained Rust executable.
-
-## Feature overview
-
-| Area | What 0.1.0 does |
-| --- | --- |
-| **HTTP/1.1** | Keep-alive with idle timeout, HTTP/1.0, asynchronous concurrency, `HEAD`, `Expect: 100-continue`, configurable header-read / body-read / write / idle / TLS-handshake timeouts, graceful `SIGTERM`/`SIGINT` shutdown with a deadline, 408/413/421/431/400 handling, and rejection of `Content-Length` + `Transfer-Encoding` or conflicting lengths (connection closes). |
-| **Routing & vhosts** | Multiple listeners (IPv4 and IPv6) and server blocks, host-based selection, longest path-prefix matching on segment boundaries (`/api` matches `/api` and `/api/users`, never `/apix`), one action per route (`root` or `proxy`), per-route body limit and timeouts, HTTP-to-HTTPS redirect per server block, `http.unknown_host = "default" | "reject"`. |
-| **Response headers** | `headers.set` / `headers.remove` per server block and per route. Server headers apply to every response including errors; route values win for the same name. Framing and hop-by-hop headers are blocked in configuration. |
-| **Static files** | Bounded 64 KiB streaming buffer, MIME detection plus `http.mime_types` overrides, index files, directory redirects, single byte ranges with `If-Range`, strong `ETag` + `Last-Modified` validators, `304` conditionals, dotfile denial except `/.well-known/`, `deny_paths`, CIDR `allow_ips`/`deny_ips`, SPA fallback for HTML navigations, traversal and symlink-escape prevention. |
-| **Reverse proxy** | HTTP/1.1 upstreams with one target per upstream, streaming bodies both ways, pooled connection reuse, connect / response / idle timeouts, `X-Forwarded-For`/`-Proto`/`-Host` rebuilt from trusted values, original `Host` preserved, hop-by-hop headers removed, bounded retries only for idempotent requests with provably empty bodies, and `502`/`503`/`504`/`408`/`413` mapping. |
-| **TLS** | TLS 1.2/1.3 only (configurable minimum), PEM certificate chains and keys, per-server certificates selected by SNI, ALPN advertising only `http/1.1`, certificate/key mismatch fails startup, handshake timeout. Unknown SNI follows `unknown_host`; a `Host` that disagrees with the SNI-selected block gets `421`. |
-| **Config & CLI** | One TOML file, strict validation, `nero run`, `nero check`, `nero version`. |
-| **Logging** | Structured JSON or text to stdout through a bounded queue and dedicated writer thread; drops are counted; access log includes time, request ID, client IP, host, method, path, status, bytes, duration, upstream; access log can be disabled; secrets are never logged. |
-| **Monitoring** | Separate admin listener (default `127.0.0.1:9090`, can be disabled) serving `GET /__internal/health` (200 running, 503 while draining) and `GET /__internal/stats`. Admin requests are not counted. Metrics: `requests_received`, `responses_sent`, `active_connections`, `accepted_connections`, `failed_requests`. |
-
-**Deferred to 0.2.0 (P1) and later:** configuration reload (`SIGHUP`), HTTP/2,
-Gzip compression, WebSocket/Upgrade forwarding, rate limiting, load balancing
-and health checks, upstream TLS, redirect route actions, prefix stripping,
-proxy header overrides, precompressed files, custom error pages, wildcard hosts,
-response caching (P2), and multi-range responses (P2). P1 options are rejected
-at validation time — see
-[docs/configuration.md](docs/configuration.md#what-010-rejects).
+> [!NOTE]
+> NERO is at version 0.1.0. It has 218 automated tests, but its HTTP parser has
+> not been fuzzed and the 72-hour soak test has not been run. Do both before
+> exposing it to the open internet in production.
 
 ## Quick start
 
-Requirements: Linux and Rust **1.85 or newer** (the MSRV declared in
-`Cargo.toml` and checked by CI). No configuration file is needed to build.
+You need Linux and Rust 1.85 or newer.
 
 ```bash
 # 1. Build the release binary (a few minutes the first time).
@@ -106,19 +67,115 @@ EOF
 curl http://localhost:8080/
 ```
 
-That is a working static site in **9 lines of TOML**. `root = "site"` is
-resolved relative to the directory containing `nero.toml`, not the current
-directory, so the server can be started from anywhere. `Ctrl-C` or `SIGTERM`
-triggers a graceful drain.
+`root` is relative to the directory that contains `nero.toml`. `Ctrl-C` or
+`SIGTERM` stops the server after active requests finish.
 
-Want HTTPS, a reverse proxy, or systemd? Follow the
+For HTTPS, a reverse proxy, or systemd, follow the
 [quick start guide](docs/quickstart.md).
 
-## Configuration example
+## Features
 
-A fuller 0.1.0 configuration: HTTP-to-HTTPS redirect, TLS with SNI, security
-headers, a reverse-proxied API with an upload route, and an SPA site with access
-rules.
+| Area | Included in 0.1.0 |
+| --- | --- |
+| **Static files** | `sendfile` and an open-file cache on Linux, `ETag` and `304`, byte ranges, index files, SPA fallback, dotfiles denied by default |
+| **Reverse proxy** | Connection reuse, streaming in both directions, safe retries, connect / response / idle timeouts, trusted `X-Forwarded-*` headers |
+| **TLS** | TLS 1.2 and 1.3, certificate per host name (SNI), HTTP-to-HTTPS redirect |
+| **Routing** | Virtual hosts, longest path prefix, IP allow and deny lists, limits, timeouts, and response headers per route |
+| **HTTP/1.1** | Keep-alive, limits on connections, headers, and bodies, graceful shutdown |
+| **Operations** | JSON or text logs, health and stats endpoints on a separate loopback listener |
+
+**Not in 0.1.0:** HTTP/2, WebSocket, compression, load balancing, rate limiting,
+and configuration reload. Options for them are rejected with a clear error, never
+silently ignored. See the [roadmap](#roadmap).
+
+## Performance
+
+Requests per second, compared with the faster of two NGINX setups (with and
+without `open_file_cache`; upstream `keepalive` on for the proxy):
+
+| Scenario | NERO | NGINX | NERO vs NGINX |
+| --- | ---: | ---: | ---: |
+| Static, 1 KiB | 353,226 | 287,268 | **123%** |
+| Static, 64 KiB | 150,589 | 135,778 | **111%** |
+| Static, 8 MiB | 1,986 | 1,872 | 106% (tie) |
+| Reverse proxy, 1 KiB | 132,611 | 106,749 | **124%** |
+| HTTPS, 1 KiB | 245,126 | 219,692 | **112%** |
+| HTTPS, 64 KiB | 74,794 | 50,578 | **148%** |
+| HTTPS, 8 MiB | 868 | 728 | **119%** |
+
+With 10,000 open connections, NERO served 193,425 requests per second with no
+errors and a peak of 126 MiB of memory.
+
+**Read these numbers with care:**
+
+- **Client and server shared 4 vCPUs,** so single runs vary by tens of percent.
+  Treat differences below about 10% as a tie.
+- **The load generator matters.** With `nero-bench` instead of `wrk`, 1 KiB static
+  was level (101%) and 8 MiB static was behind NGINX (88%).
+- **The lead comes from a fast path** for `GET` and `HEAD` on Linux. Requests with
+  a body, byte ranges, and other platforms take the general path, which was not
+  compared with NGINX.
+
+<details>
+<summary><b>Full results with p99 latency and Caddy</b></summary>
+
+<br>
+
+NGINX 1.31.11, Caddy 2.11.9, `wrk` with 64 keep-alive connections, median of 5
+runs of 2 seconds, logging off, files on ext4. AMD EPYC VM, 4 vCPU, 8 GiB RAM,
+Linux 6.18.60. No run had an error or a non-2xx response.
+
+| Scenario | NERO | NGINX | NGINX + `open_file_cache` | Caddy | NERO vs best NGINX |
+| --- | --- | --- | --- | --- | --- |
+| Static, 1 KiB | 353,226 (1.57 ms) | 287,268 (3.91 ms) | 265,681 (3.82 ms) | 65,638 (10.71 ms) | **123%** |
+| Static, 64 KiB | 150,589 (3.78 ms) | 129,017 (41.75 ms) | 135,778 (42.05 ms) | 32,089 (12.72 ms) | **111%** |
+| Static, 8 MiB | 1,986 (54.91 ms) | 1,846 (62.94 ms) | 1,872 (99.04 ms) | 467 (444.47 ms) | **106%** |
+| Reverse proxy, 1 KiB | 132,611 (3.73 ms) | – | 106,749 (3.50 ms) | 29,908 (10.23 ms) | **124%** |
+| HTTPS static, 1 KiB | 245,126 (3.71 ms) | 182,189 (3.87 ms) | 219,692 (4.15 ms) | – | **112%** |
+| HTTPS static, 64 KiB | 74,794 (4.44 ms) | 50,034 (5.72 ms) | 50,578 (5.68 ms) | – | **148%** |
+| HTTPS static, 8 MiB | 868 (130.72 ms) | 728 (220.85 ms) | 709 (252.64 ms) | – | **119%** |
+
+</details>
+
+Method, more tables, and caveats: [bench/RESULTS.md](bench/RESULTS.md).
+
+## Configuration
+
+A site with an API behind it:
+
+```toml
+config_version = 1
+
+[[upstreams]]
+name = "api"
+targets = ["127.0.0.1:3000"]
+
+[[servers]]
+listen = ["0.0.0.0:80"]
+server_names = ["example.com"]
+redirect_to_https = true
+
+[[servers]]
+listen = ["0.0.0.0:443"]
+server_names = ["example.com"]
+
+[servers.tls]
+cert = "/etc/nero/certs/example.com.pem"
+key = "/etc/nero/certs/example.com.key"
+
+[[servers.routes]]
+path_prefix = "/"
+root = "/var/www/example"
+
+[[servers.routes]]
+path_prefix = "/api"
+proxy = "api"
+```
+
+<details>
+<summary><b>Larger example: limits, timeouts, headers, uploads, and an SPA</b></summary>
+
+<br>
 
 ```toml
 config_version = 1
@@ -189,201 +246,120 @@ fallback = "/index.html"
 deny_paths = ["*.bak", "*.env"]
 ```
 
-Every option, default, and validation rule is documented in
-[NERO_Config_Reference.md](NERO_Config_Reference.md); implementation
-clarifications are in [docs/configuration.md](docs/configuration.md).
-Run `nero check -c nero.toml` before every deploy.
+</details>
 
-## CLI
+Every option and default is listed in the
+[configuration reference](NERO_Config_Reference.md).
 
-```text
-nero run    [-c, --config <PATH>]   Start the server (default: nero.toml)
-nero check  [-c, --config <PATH>]   Validate the configuration and exit 0/1
-nero version                        Print "nero 0.1.0"
-```
+### Commands
 
-- `nero check` prints `configuration OK: <path>` on stdout and exits 0, or writes
-  `error: <location>: <problem>` plus `  fix: <suggestion>` to stderr and exits 1.
-  Warnings (non-loopback admin address, private key readable by group/others)
-  are printed on stderr and do not fail the check.
-- `nero run` logs structured JSON (or text) to stdout and exits non-zero if the
-  configuration is invalid or a listener cannot bind.
-
-## Performance
-
-Measured on a dedicated **instabox Linux VM** (AMD EPYC, 4 vCPU, 8 GiB RAM,
-kernel `6.18.60`) with one identical keep-alive HTTP/1.1 load generator
-(`nero-bench`, 64 connections, 5 × 5 s after 1 s warm-up, logging off). All
-engines used loopback; median of 5 runs.
-
-| Scenario | NERO | NGINX 1.31.11 | Caddy 2.11.9 | NERO vs NGINX | NERO vs Caddy |
-| --- | --- | --- | --- | --- | --- |
-| Small static, 1 KiB | **55.1k RPS** (p99 2.79 ms) | 242.7k (p99 1.12 ms) | 55.5k (p99 6.81 ms) | 22.7% | **99.3%** |
-| Medium file, 64 KiB | **36.1k RPS** (p99 4.90 ms) | 130.0k (p99 2.40 ms) | 36.0k (p99 9.97 ms) | 27.7% | **100.1%** |
-| Large file, 8 MiB | **672 RPS** (p99 124 ms) | 4,702 (p99 33.9 ms) | 720 (p99 325 ms) | 14.3% | **93.3%** |
-| Reverse proxy, 1 KiB | **41.8k RPS** (p99 3.24 ms) | 15.0k (p99 45.5 ms) | 22.2k (p99 9.90 ms) | **278%** | **189%** |
-
-Zero transport errors and zero non-2xx responses across all 60 measured runs.
-
-Other measured numbers on the same VM:
-
-- **10,000 concurrent connections** (keep-alive, 1 KiB static): 33,356 RPS,
-  **0 errors**, p50 366 ms, p99 851 ms; server RSS ~570 MiB under load.
-- **Startup** (spawn → first TCP accept, 10 iterations): median **2.5 ms**.
-- **Idle RSS**: **5.5 MiB** (admin disabled, 6 threads).
-- **Soak smoke** (20 s, 64 connections): 737,723 requests, 0 errors, RSS
-  +7.2%, PASS — not the 72-hour soak.
-
-**Honest read:** on static files NERO matches Caddy and is roughly 4× behind
-NGINX, which uses `sendfile`/`tcp_nopush` while NERO streams through a 64 KiB
-userspace buffer; it beats both on the small keep-alive proxy workload. The PRD
-static target ("≥70% of NGINX") is not met yet; `sendfile`/`io_uring` is a later
-phase. Methodology, full tables, and caveats are in
-[bench/RESULTS.md](bench/RESULTS.md); reproduce with `bench/run.sh` (the
-NGINX/Caddy configs are in `bench/nginx.conf` and `bench/Caddyfile`). Local-host
-single-machine baseline numbers are recorded there too.
+| Command | What it does |
+| --- | --- |
+| `nero run -c nero.toml` | Start the server |
+| `nero check -c nero.toml` | Validate the configuration; exits 1 and suggests a fix on error |
+| `nero version` | Print the version |
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    A[Accept] --> B{TLS?}
-    B -- yes --> C["Handshake, SNI, ALPN"]
-    B -- no --> D["Parse and apply limits"]
-    C --> D
-    D --> E["Resolve client IP"]
-    E --> F["Select server and route"]
-    F --> G["Access rules"]
-    G --> H{Action}
-    H --> I[Static]
-    H --> J[Proxy]
-    I --> L["Headers + Server header"]
-    J --> L
-    L --> M["Counters and access log"]
+    A[Accept] --> W[Worker thread]
+    W --> T{TLS?}
+    T -- yes --> H["Handshake, SNI"]
+    T -- no --> P[Parse request]
+    H --> P
+    P --> Q{"Simple GET or HEAD?"}
+    Q -- yes --> F["Fast path"]
+    Q -- no --> G["General path (hyper)"]
+    F --> R["Routing and access rules"]
+    G --> R
+    R --> S["Static file"]
+    R --> U["Reverse proxy"]
 ```
 
-One crate, no `unsafe` (`#![forbid(unsafe_code)]`), split into small modules:
+- **One event loop per worker thread.** A connection stays on its worker.
+- **Two paths, one set of rules.** Simple requests are answered by NERO's own
+  HTTP loop. All others are handed to [hyper](https://hyper.rs) before anything
+  is done with them. Both use the same routing and access checks.
+- **Fixed limits.** Every queue, pool, and cache is bounded.
+- **Fixed configuration.** It is read once at startup and never changes.
+
+<details>
+<summary><b>Source layout</b></summary>
+
+<br>
 
 ```text
 src/
-├── cli.rs       commands and signal handling
-├── config.rs    strict TOML parser, validator, defaults
-├── model.rs     immutable runtime configuration snapshot
-├── server.rs    listeners, connection manager, request dispatch, admin API, shutdown
-├── timeout_io.rs header/body/write timeouts and ambiguous-framing detection
-├── http_util.rs path normalization, headers, MIME, ETag, ranges, error pages
-├── static.rs    files, conditionals, single ranges, SPA fallback
-├── proxy.rs     pooled HTTP/1.1 upstreams, retries, timeouts
-├── tls.rs       certificate loading, cert/key validation, SNI selection
-├── logger.rs    bounded-queue JSON/text logging
-└── metrics.rs   lock-free counters
+├── cli.rs         commands and signal handling
+├── config.rs      strict TOML parser, validator, defaults
+├── model.rs       immutable runtime configuration snapshot
+├── server.rs      listeners, connection manager, request dispatch, admin API, shutdown
+├── timeout_io.rs  header/body/write timeouts
+├── framing.rs     ambiguous-framing detection, including pipelined requests
+├── http_util.rs   path normalization, headers, MIME, ETag, ranges, error pages
+├── worker.rs      one single-threaded runtime per worker thread
+├── fast.rs        Linux fast path: own HTTP/1.1 loop, sendfile
+├── fast_proxy.rs  fast path to upstreams, per-worker connection pool
+├── file_cache.rs  open files and prebuilt response heads
+├── static.rs      files, conditionals, single ranges, SPA fallback
+├── proxy.rs       pooled HTTP/1.1 upstreams, retries, timeouts
+├── tls.rs         certificate loading, cert/key validation, SNI selection
+├── logger.rs      bounded-queue JSON/text logging
+└── metrics.rs     lock-free counters
 ```
 
-Key design decisions (full rationale in
-[NERO_Technical_Design.md](NERO_Technical_Design.md)):
+</details>
 
-- The validated configuration is an **immutable snapshot** shared by reference;
-  request processing never reads the TOML file.
-- **Bodies are streamed**, never collected; every queue, pool, and cache has a
-  fixed bound.
-- The **connection limit is enforced at accept time** (over the limit → `503`).
-- The request path is **normalized once**, so routing, access rules, and file
-  access all see the same value.
-- A **panic is contained** to its connection; logging never blocks the request
-  path; file descriptors exhaustion triggers a short accept backoff.
-
-See [docs/architecture.md](docs/architecture.md) for the request lifecycle and
-module map.
+More detail: [docs/architecture.md](docs/architecture.md).
 
 ## Documentation
 
-| Document | What it covers |
+| Guide | Contents |
 | --- | --- |
-| [docs/quickstart.md](docs/quickstart.md) | Static site, reverse proxy, HTTPS (with test fixtures or OpenSSL), CLI, systemd hint, troubleshooting. |
-| [docs/configuration.md](docs/configuration.md) | Implementation-accurate configuration guide: path resolution, validation, access rules, header semantics, upstream restrictions, static mapping, logging/monitoring behavior, 0.1.0 clarifications. |
-| [NERO_Config_Reference.md](NERO_Config_Reference.md) | Authoritative table of every option, type, default, and priority. |
-| [NERO_PRD.md](NERO_PRD.md) | Requirements, priorities, acceptance criteria, release criteria, roadmap. |
-| [NERO_Technical_Design.md](NERO_Technical_Design.md) | Stack, design decisions, processing rules, status codes, testing, benchmarking. |
-| [docs/deployment.md](docs/deployment.md) | systemd and container deployment, hardening, upgrade notes. |
-| [docs/architecture.md](docs/architecture.md) | Module map, startup, request lifecycle, timeouts, shutdown. |
-| [bench/README.md](bench/README.md), [bench/RESULTS.md](bench/RESULTS.md) | Benchmark methodology, harness usage, NGINX/Caddy comparison, caveats. |
-| [SECURITY.md](SECURITY.md) | Vulnerability reporting, disclosure process, hardening recommendations. |
+| [Quick start](docs/quickstart.md) | Static site, proxy, HTTPS, troubleshooting |
+| [Configuration guide](docs/configuration.md) | How each setting behaves |
+| [Configuration reference](NERO_Config_Reference.md) | Every option, type, and default |
+| [Deployment](docs/deployment.md) | systemd, containers, hardening |
+| [Architecture](docs/architecture.md) | Modules and request lifecycle |
+| [Benchmarks](bench/README.md) | Method and how to reproduce |
+| [Product requirements](NERO_PRD.md) and [technical design](NERO_Technical_Design.md) | Goals and design decisions |
 
-## Building from source
+## Build and test
 
 ```bash
-cargo build --release        # binaries in target/release/
-sudo install -Dm755 target/release/nero /usr/local/bin/nero
-```
-
-- **MSRV:** Rust 1.85 (checked in CI; all locked dependencies declare
-  `rust-version ≤ 1.85.0`).
-- **Toolchain components used in CI:** `rustfmt` and `clippy`.
-- The build produces `nero` (server) and `nero-bench` (the in-repo load
-  generator used by `bench/`).
-- Dependencies are pinned in `Cargo.lock`; license policy is in
-  [deny.toml](deny.toml).
-
-## Testing and CI
-
-```bash
-cargo test                       # 187 tests: unit + CLI/HTTP/proxy/static/TLS/observability
+cargo build --release
+cargo test
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
 ```
 
-The suite covers 120 library unit tests plus integration tests against the real
-server: CLI (5), HTTP protocol/timeouts/shutdown (11), TLS/SNI/ALPN (13),
-static serving and routing (19), proxy (11), and observability/logging/headers
-(8). Integration tests live in [tests/](tests/) and use the shared harness in
-`tests/common/mod.rs`.
+[CI](.github/workflows/ci.yml) runs these on x86_64 and ARM64, and also checks
+Rust 1.85, licenses, and known vulnerabilities.
 
-CI ([.github/workflows/ci.yml](.github/workflows/ci.yml)) runs on every push and
-pull request:
+To install the server:
 
-- `fmt` + `clippy -D warnings` + `tests` + release build on **x86_64 and ARM64**
-  (`ubuntu-24.04` and `ubuntu-24.04-arm`),
-- an **MSRV** job on Rust 1.85.0,
-- a **security/license** job running `cargo deny check` and `cargo audit`
-  (policy in [deny.toml](deny.toml)).
+```bash
+sudo install -Dm755 target/release/nero /usr/local/bin/nero
+```
 
-## Deployment
-
-Sample files are included:
-
-- [deploy/nero.service](deploy/nero.service) — hardened systemd unit (non-root
-  user, `NoNewPrivileges`, `ProtectSystem=strict`, `LimitNOFILE=65536`,
-  `SIGTERM` with a stop timeout above `runtime.shutdown_timeout`).
-- [deploy/Dockerfile](deploy/Dockerfile) — multi-stage build (pinned Rust 1.85
-  builder, Debian slim runtime, unprivileged UID 10001, CA certificates).
-- [docs/deployment.md](docs/deployment.md) — full walkthrough and hardening
-  checklist.
-
-There is no configuration reload in 0.1.0: validate with `nero check`, then
-restart. Keep the admin listener on loopback (or disable it).
+A hardened [systemd unit](deploy/nero.service) and a
+[Dockerfile](deploy/Dockerfile) are included. There is no reload yet: run
+`nero check`, then restart.
 
 ## Roadmap
 
-| Release | Scope |
+| Version | Scope |
 | --- | --- |
-| **0.1.0 (done)** | HTTP/1.1 server, validated config + CLI, routing/vhosts, response headers, static files, reverse proxy, TLS, logging, monitoring, benchmarks. |
-| **0.2.0** | Configuration reload on `SIGHUP`, load balancing + health checks, redirect route actions, rate limiting, HTTP/2, WebSocket/Upgrade forwarding, upstream TLS, Gzip, precompressed files. |
-| **Later (P2)** | Response caching, Brotli, weighted/least-connections balancing, multi-range responses, `sendfile`/`io_uring`, `openat2` path resolution. |
-
-See [NERO_PRD.md](NERO_PRD.md) §8 for phases and exit criteria.
+| **0.1.0** | HTTP/1.1, static files, reverse proxy, TLS, logging, monitoring |
+| **0.2.0** | Reload on `SIGHUP`, load balancing and health checks, HTTP/2, WebSocket, gzip, rate limiting, upstream TLS |
+| **Later** | Response caching, Brotli, multi-range responses, `io_uring`, `openat2` |
 
 ## Security
 
-NERO treats the request path as untrusted input and bounds every client input.
-Report vulnerabilities privately rather than in a public issue — see
-[SECURITY.md](SECURITY.md) for the process and hardening recommendations.
-Highlights: path traversal and request smuggling are blocked, forwarded headers
-are trusted only from `http.trusted_proxies`, TLS defaults are TLS 1.2+ with
-rustls/ring, monitoring endpoints default to loopback, and the crate contains no
-`unsafe` code.
+Please report vulnerabilities privately, as described in
+[SECURITY.md](SECURITY.md), not in a public issue.
 
 ## License
 
-NERO is released under the **MIT License** — see [LICENSE](LICENSE). Copyright
-(c) 2026 NERO contributors. `Cargo.toml` declares `license = "MIT"`. Contributions
-are accepted under the same license.
+[MIT](LICENSE)

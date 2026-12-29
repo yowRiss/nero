@@ -99,7 +99,49 @@ The 72-hour soak required by the release criteria has **not** been run. A 20-sec
 
 Twenty seconds proves the harness runs and the RSS sampling works; it says nothing about 72-hour stability. The full run is `SOAK_DURATION=72h bench/soak.sh` (or simply `bench/soak.sh`) on a dedicated machine, followed by inspection of `samples.csv` and the RSS trend.
 
+## Fast path comparison on instabox (2026-12-29, current code)
+
+This section supersedes the older comparison below for the current code.
+
+| | |
+| --- | --- |
+| Machine | instabox `nero-linux`: AMD EPYC, 4 vCPU, 8 GiB RAM, kernel `6.18.60-instabox`, ext4 |
+| NERO | working tree after `75329e1` with the fast path (release, `lto = "fat"`, rustc 1.99.0) |
+| NGINX / Caddy | 1.31.11 / 2.11.9 in Docker with host networking; proxy upstream: a separate NGINX |
+| Load | 64 keep-alive connections, 5 interleaved rounds of 2 s, logging off |
+
+Median RPS, median p99 in parentheses; 0 errors and 0 non-2xx in all runs.
+
+`wrk` (2 threads):
+
+| Scenario | NERO | NGINX | NGINX + `open_file_cache` | Caddy | NERO vs best NGINX |
+| --- | --- | --- | --- | --- | --- |
+| Static, 1 KiB | 353,226 (1.57 ms) | 287,268 (3.91 ms) | 265,681 (3.82 ms) | 65,638 (10.71 ms) | **123%** |
+| Static, 64 KiB | 150,589 (3.78 ms) | 129,017 (41.75 ms) | 135,778 (42.05 ms) | 32,089 (12.72 ms) | **111%** |
+| Static, 8 MiB | 1,986 (54.91 ms) | 1,846 (62.94 ms) | 1,872 (99.04 ms) | 467 (444.47 ms) | **106%** |
+| Reverse proxy, 1 KiB | 132,611 (3.73 ms) | – | 106,749 (3.50 ms) | 29,908 (10.23 ms) | **124%** |
+| HTTPS static, 1 KiB | 245,126 (3.71 ms) | 182,189 (3.87 ms) | 219,692 (4.15 ms) | – | **112%** |
+| HTTPS static, 64 KiB | 74,794 (4.44 ms) | 50,034 (5.72 ms) | 50,578 (5.68 ms) | – | **148%** |
+| HTTPS static, 8 MiB | 868 (130.72 ms) | 728 (220.85 ms) | 709 (252.64 ms) | – | **119%** |
+
+`nero-bench` (plain HTTP only):
+
+| Scenario | NERO | NGINX | NGINX + `open_file_cache` | Caddy | NERO vs best NGINX |
+| --- | --- | --- | --- | --- | --- |
+| Static, 1 KiB | 215,370 (0.81 ms) | 207,365 (1.24 ms) | 214,219 (0.87 ms) | 64,818 (5.07 ms) | **101%** |
+| Static, 64 KiB | 129,566 (2.02 ms) | 118,411 (2.40 ms) | 117,758 (1.70 ms) | 36,012 (8.24 ms) | **109%** |
+| Static, 8 MiB | 3,463 (269.68 ms) | 3,922 (268.06 ms) | 3,735 (267.99 ms) | 546 (372.28 ms) | **88%** |
+| Reverse proxy, 1 KiB | 156,298 (1.84 ms) | – | 111,440 (3.07 ms) | 32,213 (8.31 ms) | **140%** |
+
+- **8 MiB over plain HTTP is a tie.** The two clients disagree on who is ahead and the ranges overlap; both servers spend nearly all their time in the kernel's `sendfile`.
+- **Files must be on a regular file system.** On tmpfs, HTTPS downloads of 8 MiB were slower than NGINX (615 vs 802 RPS), because tmpfs rejects non-blocking reads and NERO falls back to its blocking pool.
+- **10,000 connections** (1 KiB): 193,425 RPS, 0 errors, p99 164 ms, peak RSS 129,140 KiB. The previous code gave 39,650 RPS and 729,276 KiB in the same test.
+- **Access log on** (1 KiB, output discarded): 199,037–284,012 RPS in two runs, 40,784–41,294 before.
+- Client and servers share 4 vCPUs. Differences below about 10% are not meaningful.
+
 ## Remote comparison on instabox (NERO vs NGINX vs Caddy, 2026-12-29)
+
+> **Outdated, and the proxy comparison is wrong.** These numbers predate the fast path. The NGINX configuration had no upstream `keepalive`, so NGINX opened a new connection per request; with it, NGINX was faster than NERO at that time (95,558 vs 66,146 RPS).
 
 A second run on a dedicated Linux VM (instabox sandbox, NOT the local workstation) compares NERO against NGINX and Caddy with one identical harness. Raw artifacts were left on the sandbox; the durable numbers are below.
 
@@ -180,12 +222,12 @@ This meets the "0 errors at 10,000 connections" MVP target on this VM; the per-c
 
 - **Single machine, loopback.** The `nero-bench` client, the NERO server, and (for `proxy`) the proxy and upstream all share 8 logical CPUs on one host. The client can itself be the bottleneck, especially for the small and proxy scenarios, and the large-file numbers are partly memory-bandwidth-bound. These are not capacity-planning numbers. The Technical Design requires a separate load-generator machine for publishable results.
 - **Host contention during this run.** The host was shared with other build/test jobs: `/proc/loadavg` was 1.96 at the start and 28.49 at the end of the ~2-minute run. That explains the large spread and the drift in the medium/proxy/large sections; the numbers are genuine but noisy. Rerun `bench/run.sh` on an idle host before quoting.
-- **NGINX/Caddy comparison**: the local baseline below has no comparison, but the separate instabox run above does (NERO ~23-28% of NGINX on static, ~99-100% of Caddy, and 1.9-2.8x NGINX/Caddy on the 1 KiB proxy).
+- **NGINX/Caddy comparison**: the local baseline below has no comparison, but the separate instabox run above does (NERO ~23-28% of NGINX on static, ~99-100% of Caddy, for the old code; see the fast path comparison for current numbers).
 - **Local 10,000-connection run**: not done locally (the harness used 64 connections); the instabox run above did 10,000 connections with 0 errors. New-connections-per-second (keep-alive off) and TLS throughput were not benchmarked (`nero-bench` is plain HTTP only).
 - **No 72-hour soak.** Only the 20-second smoke above. 30-minute sustained CPU/memory runs, FD-exhaustion tests, and fuzzing were not run.
 - **Short, closed-loop runs.** 5 s measured per run (1 s warm-up). `nero-bench` is closed-loop: high latencies are partly an artifact of the client sending the next request only after the previous response, and there is limited coordinated-omission coverage. Constant-rate latency at 70% of peak requires `wrk2` or `oha` on a separate host, per the Technical Design.
 - **Logging is off** in the benchmark configs (`access_log = false`, `level = "warn"`). The default access-log path, with its bounded queue and stdout writer, was not measured under load.
-- **No TLS, no ARM64, no monitoring-overhead measurement.** TLS throughput/latency, ARM64 performance, the <2% monitoring overhead goal, and the 72-hour soak remain unmeasured. ARM64 is built and tested in CI only.
+- **No ARM64, no monitoring-overhead measurement.** ARM64 performance, the <2% monitoring overhead goal, and the 72-hour soak remain unmeasured. ARM64 is built and tested in CI only.
 - **Workload size.** The large scenario is 8 MiB, not 100 MiB, and every scenario hits a warm page cache after the first request; cold-cache/disk-bound behavior is not represented.
 - **No commit.** The repository had no git commit when the run was made, so the raw files cannot be tied to a commit hash; the run used the working tree at that time.
 

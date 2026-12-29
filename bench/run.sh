@@ -184,7 +184,7 @@ write_config "$WORK/startup.toml" "$STARTUP_PORT" "-" "$SITE" "-"
   echo "nproc: $(nproc 2>/dev/null || echo unknown)"
   echo "rustc: $("$CARGO" --version 2>/dev/null || true) / $(rustc --version 2>/dev/null || true)"
   echo "nero: $("$NERO" version)"
-  echo "build_profile: release (Cargo profile: lto=thin, codegen-units=1, panic=unwind)"
+  echo "build_profile: release (Cargo profile: lto=fat, codegen-units=1, panic=unwind)"
   echo "loadavg_at_start: $(cat /proc/loadavg 2>/dev/null || echo unknown)"
   echo
   echo "--- lscpu ---"
