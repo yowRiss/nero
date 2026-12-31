@@ -1,8 +1,9 @@
 //! Fast path for HTTP/1.1 connections, plain and TLS.
 //!
-//! Serves `GET` and `HEAD` requests for existing static files and for proxy
-//! routes directly on the socket. Everything else (bodies, ranges, errors,
-//! redirects, upgrades, HTTP/1.0, unusual syntax) is *not* handled here: the
+//! Serves `GET` and `HEAD` requests for existing static files, and requests for
+//! proxy routes with or without a `Content-Length` body, directly on the socket.
+//! Everything else (chunked bodies, ranges, errors, redirects, upgrades,
+//! `Expect`, HTTP/1.0, unusual syntax) is *not* handled here: the
 //! connection is handed to the general hyper path together with the bytes that
 //! were already read, before any part of that request was acted on.
 
@@ -48,6 +49,11 @@ const SENDFILE_CHUNK: u64 = 2 * 1024 * 1024;
 /// Bytes read from a file at a time when `sendfile` cannot be used.
 const FILE_CHUNK: usize = 64 * 1024;
 
+/// How long to keep reading after a response that was sent before the request
+/// body had arrived. Closing at once would reset the connection, and the client
+/// could lose the response.
+const LINGER: Duration = Duration::from_secs(2);
+
 /// A client connection the fast path can serve.
 pub(crate) trait Transport: AsyncRead + AsyncWrite + Unpin {
     /// The TCP socket that carries the connection.
@@ -88,7 +94,7 @@ pub(crate) enum Next {
 /// A single timer reused for every deadline of a connection. Deadlines usually
 /// move forward, so the timer is only re-armed when it fires early or when a
 /// nearer deadline is needed.
-struct Timer(Pin<Box<Sleep>>);
+pub(crate) struct Timer(Pin<Box<Sleep>>);
 
 impl Timer {
     fn new(deadline: Instant) -> Self {
@@ -96,7 +102,7 @@ impl Timer {
     }
 
     /// True once `deadline` has passed; otherwise the task is woken in time.
-    fn poll_expired(&mut self, cx: &mut Context<'_>, deadline: Instant) -> bool {
+    pub(crate) fn poll_expired(&mut self, cx: &mut Context<'_>, deadline: Instant) -> bool {
         if self.0.deadline() > deadline {
             self.0.as_mut().reset(deadline);
         }
@@ -150,7 +156,11 @@ impl Shutdown {
 /// connection's read buffer.
 pub(crate) struct Request {
     pub(crate) head: Range<usize>,
+    pub(crate) method: &'static str,
     pub(crate) is_head: bool,
+    /// Declared body length. The body follows `head`; the part that arrived
+    /// with it is in the read buffer.
+    pub(crate) content_length: Option<u64>,
     target: Range<usize>,
     host: Range<usize>,
     keep_alive: bool,
@@ -167,7 +177,7 @@ enum Parsed {
 }
 
 pub(crate) struct Connection<'a, S> {
-    stream: S,
+    pub(crate) stream: S,
     scheme: Scheme,
     /// The server block selected by SNI, which `Host` must agree with.
     tls_server: Option<usize>,
@@ -180,7 +190,9 @@ pub(crate) struct Connection<'a, S> {
     end: usize,
     /// Response head under construction; reused between requests.
     pub(crate) out: Vec<u8>,
-    timer: Timer,
+    pub(crate) timer: Timer,
+    /// The connection must close while the client is still sending a body.
+    pub(crate) body_unread: bool,
     shutdown: Shutdown,
     /// The last `Host` value and the server block it selected.
     last_host: Option<(Vec<u8>, usize)>,
@@ -220,6 +232,7 @@ pub(crate) async fn serve<S: Transport>(
         end: 0,
         out: Vec::with_capacity(512),
         timer: Timer::new(Instant::now() + idle),
+        body_unread: false,
         shutdown: Shutdown::new(shutdown),
         last_host: None,
     };
@@ -230,10 +243,13 @@ pub(crate) async fn serve<S: Transport>(
             Err(_) => return Exit::Closed,
         };
         match conn.handle(&request).await {
-            Ok(Next::KeepAlive) => conn.start = request.head.end,
+            Ok(Next::KeepAlive) => conn.start = conn.buffered_body(&request).end,
             Ok(Next::HandOff) => return conn.hand_off(),
             Ok(Next::Close) => {
                 let _ = conn.stream.shutdown().await;
+                if conn.body_unread {
+                    conn.discard_input().await;
+                }
                 return Exit::Closed;
             }
             Err(_) => return Exit::Closed,
@@ -245,6 +261,26 @@ impl<S: Transport> Connection<'_, S> {
     fn hand_off(self) -> Exit<S> {
         let rest = Bytes::copy_from_slice(&self.buffer[self.start..self.end]);
         Exit::HandOff(self.stream, rest)
+    }
+
+    /// The part of the request body that is in the read buffer.
+    pub(crate) fn buffered_body(&self, request: &Request) -> Range<usize> {
+        let start = request.head.end;
+        let available = self.end - start;
+        let length = request.content_length.unwrap_or(0);
+        start..start + usize::try_from(length).map_or(available, |len| len.min(available))
+    }
+
+    /// Read and drop what the client still sends, for a short time.
+    async fn discard_input(&mut self) {
+        let deadline = Instant::now() + LINGER;
+        self.start = 0;
+        loop {
+            self.end = 0;
+            if !matches!(self.read_more(deadline, false).await, Ok(1..)) {
+                return;
+            }
+        }
     }
 
     /// Read until a complete request head is buffered. `Ok(None)` hands the
@@ -374,7 +410,7 @@ impl<S: Transport> Connection<'_, S> {
         } else {
             (self.peer_ip, self.scheme)
         };
-        let facts = Facts {
+        let mut facts = Facts {
             request,
             server: server_index,
             client_ip,
@@ -384,7 +420,8 @@ impl<S: Transport> Connection<'_, S> {
 
         let target = &self.buffer[request.target.clone()];
         let raw_path = target.split(|&b| b == b'?').next().unwrap_or(target);
-        if !request.has_range {
+        let is_read = matches!(request.method, "GET" | "HEAD");
+        if is_read && !request.has_range {
             if let Some(file) = file_cache::lookup(server_index, raw_path, started.into_std()).await
             {
                 if is_denied(&file.route, client_ip) {
@@ -407,14 +444,22 @@ impl<S: Transport> Connection<'_, S> {
             return Ok(Next::HandOff);
         }
         match &route.action {
-            RouteAction::Static { .. } if request.has_range => Ok(Next::HandOff),
+            RouteAction::Static { .. } if request.has_range || !is_read => Ok(Next::HandOff),
             RouteAction::Static { .. } => {
                 match file_cache::load(config, server_index, raw_path, &path, route).await {
                     Some(file) => self.send_file(&facts, &file).await,
                     None => Ok(Next::HandOff),
                 }
             }
-            RouteAction::Proxy { upstream } => self.proxy(&facts, route, upstream, scheme).await,
+            // The general path answers 413 without contacting the upstream.
+            RouteAction::Proxy { .. }
+                if request.content_length.unwrap_or(0) > route.max_body_size =>
+            {
+                Ok(Next::HandOff)
+            }
+            RouteAction::Proxy { upstream } => {
+                self.proxy(&mut facts, route, upstream, scheme).await
+            }
         }
     }
 
@@ -544,7 +589,7 @@ impl<S: Transport> Connection<'_, S> {
                     request_id: metrics.next_request_id(),
                     client_ip: facts.client_ip,
                     host: text(&facts.request.host),
-                    method: if facts.request.is_head { "HEAD" } else { "GET" },
+                    method: facts.request.method,
                     path,
                     status,
                     bytes: *sent.as_ref().unwrap_or(&0),
@@ -564,6 +609,16 @@ impl<S: Transport> Connection<'_, S> {
     /// Write `out` followed by `body`. Each write that makes no progress is
     /// bounded by `timeouts.write`.
     pub(crate) async fn write_out(&mut self, body: &[u8]) -> io::Result<()> {
+        self.write_out_while(body, |_, _| {}).await
+    }
+
+    /// Like [`Self::write_out`]; `meanwhile` runs whenever the client is not
+    /// ready to take more.
+    pub(crate) async fn write_out_while(
+        &mut self,
+        body: &[u8],
+        mut meanwhile: impl FnMut(&mut Context<'_>, &mut S),
+    ) -> io::Result<()> {
         let Connection {
             stream,
             out,
@@ -575,14 +630,18 @@ impl<S: Transport> Connection<'_, S> {
         let (mut head, mut body) = (out.as_slice(), body);
         while !head.is_empty() || !body.is_empty() {
             let written = with_timeout(timer, timeout, |cx| {
-                let stream = Pin::new(&mut *stream);
-                if body.is_empty() {
-                    stream.poll_write(cx, head)
+                let client = Pin::new(&mut *stream);
+                let written = if body.is_empty() {
+                    client.poll_write(cx, head)
                 } else if head.is_empty() {
-                    stream.poll_write(cx, body)
+                    client.poll_write(cx, body)
                 } else {
-                    stream.poll_write_vectored(cx, &[IoSlice::new(head), IoSlice::new(body)])
+                    client.poll_write_vectored(cx, &[IoSlice::new(head), IoSlice::new(body)])
+                };
+                if written.is_pending() {
+                    meanwhile(cx, stream);
                 }
+                written
             })
             .await?;
             if written == 0 {
@@ -719,6 +778,8 @@ pub(crate) enum WaitError {
     TimedOut,
     Failed,
     ClientGone,
+    /// The client took too long to send the request body.
+    ClientSlow,
 }
 
 /// Run one I/O operation, failing with `TimedOut` if it stays pending.
@@ -762,11 +823,16 @@ fn parse_request(buffer: &[u8], start: usize, end: usize, max_headers: usize) ->
         Ok(httparse::Status::Partial) => return Parsed::Partial,
         Err(_) => return Parsed::Unsupported,
     };
-    let is_head = match parsed.method {
-        Some("GET") => false,
-        Some("HEAD") => true,
+    let method = match parsed.method {
+        Some("GET") => "GET",
+        Some("HEAD") => "HEAD",
+        Some("POST") => "POST",
+        Some("PUT") => "PUT",
+        Some("PATCH") => "PATCH",
+        Some("DELETE") => "DELETE",
         _ => return Parsed::Unsupported,
     };
+    let takes_body = !matches!(method, "GET" | "HEAD");
     let target = parsed.path.unwrap_or("").as_bytes();
     if parsed.version != Some(1) || !is_plain_target(target) {
         return Parsed::Unsupported;
@@ -778,7 +844,9 @@ fn parse_request(buffer: &[u8], start: usize, end: usize, max_headers: usize) ->
     };
     let mut request = Request {
         head: start..start + head_len,
-        is_head,
+        method,
+        is_head: method == "HEAD",
+        content_length: None,
         target: range(target),
         host: 0..0,
         keep_alive: true,
@@ -805,7 +873,12 @@ fn parse_request(buffer: &[u8], start: usize, end: usize, max_headers: usize) ->
             }
             6 if is("expect") => return Parsed::Unsupported,
             7 if is("upgrade") => return Parsed::Unsupported,
-            14 if is("content-length") => return Parsed::Unsupported,
+            14 if is("content-length") => match parse_length(header.value) {
+                Some(length) if takes_body && request.content_length.is_none() => {
+                    request.content_length = Some(length);
+                }
+                _ => return Parsed::Unsupported,
+            },
             17 if is("transfer-encoding") => return Parsed::Unsupported,
             5 if is("range") => request.has_range = true,
             13 if is("if-none-match") => request.has_conditional = true,
@@ -815,10 +888,21 @@ fn parse_request(buffer: &[u8], start: usize, end: usize, max_headers: usize) ->
             _ => {}
         }
     }
-    if request.host.is_empty() {
+    // Browsers send DELETE without a length when it has no body.
+    let length_missing = takes_body && method != "DELETE" && request.content_length.is_none();
+    if request.host.is_empty() || length_missing {
         return Parsed::Unsupported;
     }
     Parsed::Request(request)
+}
+
+/// A `Content-Length` value made of digits only.
+pub(crate) fn parse_length(value: &[u8]) -> Option<u64> {
+    let digits = std::str::from_utf8(value).ok()?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
 }
 
 /// A stream that first returns bytes that were already read from it.
@@ -912,6 +996,24 @@ mod tests {
     }
 
     #[test]
+    fn declared_bodies_are_supported() {
+        for (method, header, length) in [
+            ("POST", "Content-Length: 12\r\n", Some(12)),
+            ("PUT", "content-length: 0\r\n", Some(0)),
+            ("PATCH", "Content-Length: 007\r\n", Some(7)),
+            ("DELETE", "Content-Length: 3\r\n", Some(3)),
+            ("DELETE", "", None),
+        ] {
+            let raw = format!("{method} / HTTP/1.1\r\nHost: x\r\n{header}\r\nbody");
+            let Parsed::Request(request) = parse(&raw) else {
+                panic!("must be supported: {raw:?}");
+            };
+            assert_eq!((request.method, request.content_length), (method, length));
+            assert_eq!(&raw[request.head.end - 2..], "body");
+        }
+    }
+
+    #[test]
     fn anything_unusual_goes_to_the_general_path() {
         for raw in [
             "POST / HTTP/1.1\r\nHost: x\r\n\r\n",
@@ -926,6 +1028,15 @@ mod tests {
             "GET / HTTP/1.1\r\nHost: x\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n",
             "GET / HTTP/1.1\r\nHost: x\r\nConnection: close, x-hop\r\n\r\n",
             "GET / HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\n\r\n",
+            "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: +5\r\n\r\n",
+            "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5, 5\r\n\r\n",
+            "POST / HTTP/1.1\r\nHost: x\r\nContent-Length:\r\n\r\n",
+            "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 99999999999999999999\r\n\r\n",
+            "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\n",
+            "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n",
+            "POST / HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nExpect: 100-continue\r\n\r\n",
+            "OPTIONS / HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n",
             "BAD\r\n\r\n",
         ] {
             assert!(matches!(parse(raw), Parsed::Unsupported), "{raw:?}");

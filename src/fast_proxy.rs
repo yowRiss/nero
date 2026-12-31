@@ -1,5 +1,6 @@
-//! Proxying for the fast path: requests without a body, forwarded over
-//! per-worker keep-alive connections to the upstream.
+//! Proxying for the fast path: requests without a body or with a
+//! `Content-Length` body, forwarded over per-worker keep-alive connections to
+//! the upstream.
 //!
 //! One task reads the client, writes the upstream, reads the upstream, and
 //! writes the client, so no other thread or task is involved. Header, retry,
@@ -7,12 +8,14 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::future::Future as _;
+use std::future::{poll_fn, Future as _};
 use std::io::{self, Write as _};
 use std::net::SocketAddr;
+use std::ops::Range;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::task::{ready, Context, Poll};
 use std::time::Duration;
 
 use http::header::{
@@ -23,7 +26,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 
-use crate::fast::{Connection, Facts, Next, Request, Transport, WaitError};
+use crate::fast::{parse_length, Connection, Facts, Next, Request, Transport, WaitError};
 use crate::framing::FramingScanner;
 use crate::http_util::{
     apply_server_header, error_page, error_response, server_header_value, write_head_fields,
@@ -35,6 +38,8 @@ use crate::model::{HeaderOps, RouteConfig, Scheme, UpstreamConfig};
 const HEAD_BUFFER: usize = 8 * 1024;
 /// Buffer used while a large response body is relayed.
 const BODY_BUFFER: usize = 64 * 1024;
+/// Buffer used while a request body is relayed that did not arrive with its head.
+const UPLOAD_BUFFER: usize = 32 * 1024;
 /// Largest accepted upstream response head.
 const MAX_RESPONSE_HEAD: usize = 256 * 1024;
 const MAX_RESPONSE_HEADERS: usize = 128;
@@ -101,13 +106,26 @@ impl Idle {
                 Err(err) if err.kind() == io::ErrorKind::WouldBlock
             )
     }
+
+    /// Ask the kernel instead of the event loop, which may not have seen yet
+    /// that the upstream closed the connection.
+    fn is_open_now(&self) -> bool {
+        use rustix::net::{recv, RecvFlags};
+        let flags = RecvFlags::PEEK | RecvFlags::DONTWAIT;
+        matches!(
+            recv(&self.upstream.stream, &mut [0u8; 1], flags),
+            Err(rustix::io::Errno::AGAIN)
+        )
+    }
 }
 
-fn take_pooled(target: &SocketAddr) -> Option<Upstream> {
+/// An idle connection to `target`. A request that cannot be repeated passes
+/// `must_be_open`, to keep the chance of losing it to a closing upstream small.
+fn take_pooled(target: &SocketAddr, must_be_open: bool) -> Option<Upstream> {
     POOL.with_borrow_mut(|pool| {
         let idle = pool.get_mut(target)?;
         while let Some(candidate) = idle.pop() {
-            if candidate.is_usable() {
+            if candidate.is_usable() && (!must_be_open || candidate.is_open_now()) {
                 return Some(candidate.upstream);
             }
         }
@@ -130,6 +148,104 @@ struct ResponseHead {
     reusable: bool,
 }
 
+/// The part of a request body that is still on its way to the upstream after
+/// the request head was sent.
+struct Upload {
+    /// Bytes the client has not sent yet.
+    unread: u64,
+    chunk: Vec<u8>,
+    /// Bytes in `chunk` the upstream has not taken yet.
+    unsent: Range<usize>,
+    /// The upload was given up.
+    stopped: bool,
+    waiting_for_client: bool,
+    /// Last time any byte moved; `None` when the body arrived with the head.
+    progress: Option<Instant>,
+}
+
+impl Upload {
+    fn new(unread: u64) -> Self {
+        Upload {
+            unread,
+            chunk: Vec::new(),
+            unsent: 0..0,
+            stopped: false,
+            waiting_for_client: false,
+            progress: (unread > 0).then(Instant::now),
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        !self.stopped && (self.unread > 0 || !self.unsent.is_empty())
+    }
+
+    /// The upstream received the whole body.
+    fn is_complete(&self) -> bool {
+        !self.stopped && self.unread == 0 && self.unsent.is_empty()
+    }
+
+    /// Move bytes until both sides would block or the body ends. An upstream
+    /// that stops reading only stops the upload: it may still answer.
+    fn advance<S: Transport>(
+        &mut self,
+        cx: &mut Context<'_>,
+        client: &mut S,
+        upstream: &mut TcpStream,
+    ) -> Result<(), WaitError> {
+        while self.is_active() {
+            match self.poll_step(cx, client, upstream) {
+                Poll::Ready(Ok(())) => self.progress = Some(Instant::now()),
+                Poll::Ready(Err(error)) => {
+                    self.stopped = true;
+                    return Err(error);
+                }
+                Poll::Pending => return Ok(()),
+            }
+        }
+        self.chunk = Vec::new();
+        Ok(())
+    }
+
+    fn poll_step<S: Transport>(
+        &mut self,
+        cx: &mut Context<'_>,
+        client: &mut S,
+        upstream: &mut TcpStream,
+    ) -> Poll<Result<(), WaitError>> {
+        self.waiting_for_client = self.unsent.is_empty();
+        if !self.waiting_for_client {
+            let unsent = &self.chunk[self.unsent.clone()];
+            match ready!(Pin::new(upstream).poll_write(cx, unsent)) {
+                Ok(written) if written > 0 => self.unsent.start += written,
+                _ => self.stopped = true,
+            }
+            return Poll::Ready(Ok(()));
+        }
+        // Never read past the body: the next request may follow it.
+        let limit = self.unread.min(UPLOAD_BUFFER as u64) as usize;
+        if self.chunk.len() < limit {
+            self.chunk.resize(limit, 0);
+        }
+        let mut space = ReadBuf::new(&mut self.chunk[..limit]);
+        let read = ready!(Pin::new(client).poll_read(cx, &mut space));
+        let read = read.map_or(0, |()| space.filled().len());
+        if read == 0 {
+            return Poll::Ready(Err(WaitError::ClientGone));
+        }
+        self.unread -= read as u64;
+        self.unsent = 0..read;
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// How long the upstream may stay silent, and the client while it still owes
+/// part of the body.
+#[derive(Clone, Copy)]
+struct Limits {
+    upstream: Duration,
+    client: Duration,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum HeadError {
     Invalid,
@@ -138,7 +254,7 @@ enum HeadError {
 impl<S: Transport> Connection<'_, S> {
     pub(crate) async fn proxy(
         &mut self,
-        facts: &Facts<'_>,
+        facts: &mut Facts<'_>,
         route: &RouteConfig,
         config: &UpstreamConfig,
         scheme: Scheme,
@@ -149,19 +265,29 @@ impl<S: Transport> Connection<'_, S> {
         } else {
             String::new()
         };
-        let request_head = self.upstream_request(facts, scheme);
-        let timeout = route.response_timeout.unwrap_or(config.response_timeout);
+        let request = facts.request;
+        // The start of the body, often all of it, is sent along with the head.
+        let first_bytes = self.upstream_request(facts, scheme);
+        let length = request.content_length.unwrap_or(0);
+        let mut upload = Upload::new(length - self.buffered_body(request).len() as u64);
 
-        let mut retries_left = config.max_retries;
-        let mut pooled = take_pooled(&config.target);
+        // Any other request may have had an effect even if no answer came, so
+        // it is sent only once (PX-08).
+        let repeatable = length == 0 && !matches!(request.method, "POST" | "PATCH");
+        let mut retries_left = if repeatable { config.max_retries } else { 0 };
+        let mut pooled = take_pooled(&config.target, !repeatable);
         let answered = loop {
-            let deadline = Instant::now() + timeout;
             let attempt = self
-                .attempt(facts, route, config, pooled.take(), &request_head, deadline)
+                .attempt(
+                    facts,
+                    route,
+                    config,
+                    pooled.take(),
+                    &first_bytes,
+                    &mut upload,
+                )
                 .await;
             match attempt {
-                // Only GET and HEAD without a body get here, so a request that
-                // was not answered may always be repeated.
                 Err(WaitError::TimedOut | WaitError::Failed) if retries_left > 0 => {
                     retries_left -= 1;
                 }
@@ -170,32 +296,46 @@ impl<S: Transport> Connection<'_, S> {
         };
         let (upstream, head) = match answered {
             Ok(answered) => answered,
-            Err(WaitError::TimedOut) => {
-                return self
-                    .send_error(facts, route, StatusCode::GATEWAY_TIMEOUT, &label)
-                    .await;
-            }
-            Err(WaitError::Failed) => {
-                return self
-                    .send_error(facts, route, StatusCode::BAD_GATEWAY, &label)
-                    .await;
-            }
             Err(WaitError::ClientGone) => return Err(io::ErrorKind::ConnectionAborted.into()),
+            Err(error) => {
+                let status = match error {
+                    WaitError::TimedOut => StatusCode::GATEWAY_TIMEOUT,
+                    WaitError::ClientSlow => StatusCode::REQUEST_TIMEOUT,
+                    _ => StatusCode::BAD_GATEWAY,
+                };
+                self.body_unread = upload.unread > 0;
+                facts.close |= self.body_unread;
+                return self.send_error(facts, route, status, &label).await;
+            }
         };
-        let sent = self.relay(upstream, &head, config).await;
+        let limits = Limits {
+            upstream: config.idle_timeout,
+            client: route.body_read_timeout,
+        };
+        let sent = self
+            .relay(upstream, &head, config, &mut upload, limits)
+            .await;
+        self.body_unread = upload.unread > 0;
         self.finish_request(facts, head.status, sent, &label)
     }
 
     /// Send the request once and read the response head into `self.out`.
     async fn attempt(
         &mut self,
-        facts: &Facts<'_>,
+        facts: &mut Facts<'_>,
         route: &RouteConfig,
         config: &UpstreamConfig,
         pooled: Option<Upstream>,
-        request_head: &[u8],
-        deadline: Instant,
+        first_bytes: &[u8],
+        upload: &mut Upload,
     ) -> Result<(Upstream, ResponseHead), WaitError> {
+        let limits = Limits {
+            upstream: route.response_timeout.unwrap_or(config.response_timeout),
+            client: route.body_read_timeout,
+        };
+        let deadline = Instant::now() + limits.upstream;
+        // A repeated request starts afresh; it never has a body.
+        upload.stopped = false;
         let mut upstream = match pooled {
             Some(upstream) => upstream,
             None => {
@@ -214,16 +354,21 @@ impl<S: Transport> Connection<'_, S> {
             }
         };
 
-        let mut unsent = request_head;
+        let mut unsent = first_bytes;
         while !unsent.is_empty() {
             let stream = &mut upstream.stream;
             let written = self
                 .while_connected(deadline, |cx| Pin::new(&mut *stream).poll_write(cx, unsent))
-                .await?;
-            if written == 0 {
-                return Err(WaitError::Failed);
+                .await;
+            match written {
+                Ok(written) if written > 0 => unsent = &unsent[written..],
+                Ok(_) | Err(WaitError::Failed) => {
+                    // It may have answered before it stopped reading.
+                    upload.stopped = true;
+                    break;
+                }
+                Err(error) => return Err(error),
             }
-            unsent = &unsent[written..];
         }
 
         loop {
@@ -233,28 +378,40 @@ impl<S: Transport> Connection<'_, S> {
                 }
                 upstream.buffer.resize(upstream.buffer.len() * 2, 0);
             }
-            if self.read_upstream(&mut upstream, deadline).await? == 0 {
+            let read = self
+                .read_upstream(&mut upstream, upload, deadline, limits)
+                .await?;
+            if read == 0 {
                 return Err(WaitError::Failed);
             }
+            // An answer that overtakes the body ends the connection after it.
+            let close = facts.close || upload.unread > 0;
             // Interim responses are consumed here, one after another.
             loop {
                 let received = &upstream.buffer[upstream.start..upstream.end];
                 let parsed = self
-                    .parse_response(received, facts, route)
+                    .parse_response(received, facts, route, close)
                     .map_err(|HeadError::Invalid| WaitError::Failed)?;
                 let Some((len, head)) = parsed else { break };
                 upstream.start += len;
-                if let Some(head) = head {
+                if let Some(mut head) = head {
+                    facts.close = close;
+                    // Leftovers of this body would become the next request.
+                    head.reusable &= upload.is_complete();
                     return Ok((upstream, head));
                 }
             }
         }
     }
 
+    /// Read from the upstream while the request body, if any is left, moves on.
+    /// Progress of the upload extends the deadline.
     async fn read_upstream(
         &mut self,
         upstream: &mut Upstream,
+        upload: &mut Upload,
         deadline: Instant,
+        limits: Limits,
     ) -> Result<usize, WaitError> {
         let Upstream {
             stream,
@@ -262,6 +419,46 @@ impl<S: Transport> Connection<'_, S> {
             end,
             ..
         } = upstream;
+        if upload.is_active() {
+            let Connection {
+                stream: client,
+                timer,
+                ..
+            } = self;
+            let read = poll_fn(|cx| {
+                upload.advance(cx, client, stream)?;
+                let mut space = ReadBuf::new(&mut buffer[*end..]);
+                if let Poll::Ready(read) = Pin::new(&mut *stream).poll_read(cx, &mut space) {
+                    let read = read.map(|()| Some(space.filled().len()));
+                    return Poll::Ready(read.map_err(|_| WaitError::Failed));
+                }
+                if !upload.is_active() {
+                    return Poll::Ready(Ok(None));
+                }
+                let progress = upload.progress.unwrap_or(deadline);
+                let (deadline, late) = if upload.waiting_for_client {
+                    (progress + limits.client, WaitError::ClientSlow)
+                } else {
+                    (
+                        deadline.max(progress + limits.upstream),
+                        WaitError::TimedOut,
+                    )
+                };
+                if timer.poll_expired(cx, deadline) {
+                    return Poll::Ready(Err(late));
+                }
+                Poll::Pending
+            })
+            .await?;
+            if let Some(read) = read {
+                *end += read;
+                return Ok(read);
+            }
+        }
+        let deadline = match upload.progress {
+            Some(progress) => deadline.max(progress + limits.upstream),
+            None => deadline,
+        };
         let read = self
             .while_connected(deadline, |cx| {
                 let mut space = ReadBuf::new(&mut buffer[*end..]);
@@ -270,15 +467,18 @@ impl<S: Transport> Connection<'_, S> {
                     .map_ok(|()| space.filled().len())
             })
             .await?;
-        upstream.end += read;
+        *end += read;
         Ok(read)
     }
 
-    /// Build the upstream request head (HTTP-10, PX-05/06).
+    /// Build the upstream request head (HTTP-10, PX-05/06), followed by the
+    /// part of the body that is already here.
     fn upstream_request(&self, facts: &Facts<'_>, scheme: Scheme) -> Vec<u8> {
         let request = facts.request;
-        let mut out = Vec::with_capacity(request.head.len() + 128);
-        out.extend_from_slice(if request.is_head { b"HEAD " } else { b"GET " });
+        let body = &self.buffer[self.buffered_body(request)];
+        let mut out = Vec::with_capacity(request.head.len() + 160 + body.len());
+        out.extend_from_slice(request.method.as_bytes());
+        out.push(b' ');
         let target = self.target(request);
         // An empty query is dropped, as on the general path.
         out.extend_from_slice(match target.strip_suffix(b"?") {
@@ -294,7 +494,11 @@ impl<S: Transport> Connection<'_, S> {
             scheme.as_str()
         );
         write_header(&mut out, b"x-forwarded-host", self.host(request));
+        if let Some(length) = request.content_length {
+            let _ = write!(out, "content-length: {length}\r\n");
+        }
         out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(body);
         out
     }
 
@@ -335,6 +539,7 @@ impl<S: Transport> Connection<'_, S> {
         received: &[u8],
         facts: &Facts<'_>,
         route: &RouteConfig,
+        close: bool,
     ) -> Result<Option<(usize, Option<ResponseHead>)>, HeadError> {
         let mut headers = [httparse::EMPTY_HEADER; MAX_RESPONSE_HEADERS];
         let mut parsed = httparse::Response::new(&mut headers);
@@ -377,7 +582,7 @@ impl<S: Transport> Connection<'_, S> {
             self.out
                 .extend_from_slice(b"transfer-encoding: chunked\r\n");
         }
-        self.finish_head(!has_date, facts.close);
+        self.finish_head(!has_date, close);
         Ok(Some((len, Some(head))))
     }
 
@@ -387,6 +592,8 @@ impl<S: Transport> Connection<'_, S> {
         mut upstream: Upstream,
         head: &ResponseHead,
         config: &UpstreamConfig,
+        upload: &mut Upload,
+        limits: Limits,
     ) -> io::Result<u64> {
         let mut total = 0u64;
         let mut scanner = FramingScanner::for_chunked_body(MAX_CHUNK_LINE);
@@ -416,7 +623,12 @@ impl<S: Transport> Connection<'_, S> {
             if head.framing == Framing::UntilClose && take > 0 {
                 let _ = write!(self.out, "{take:x}\r\n");
             }
-            self.write_out(&upstream.buffer[body]).await?;
+            let Upstream { stream, buffer, .. } = &mut upstream;
+            self.write_out_while(&buffer[body], |cx, client| {
+                // Failures also show up on the next read or write.
+                let _ = upload.advance(cx, client, stream);
+            })
+            .await?;
             self.out.clear();
             if head.framing == Framing::UntilClose && take > 0 {
                 self.out.extend_from_slice(b"\r\n");
@@ -432,10 +644,15 @@ impl<S: Transport> Connection<'_, S> {
             if upstream.buffer.len() < BODY_BUFFER {
                 upstream.buffer.resize(BODY_BUFFER, 0);
             }
-            let deadline = Instant::now() + config.idle_timeout;
-            let read = match self.read_upstream(&mut upstream, deadline).await {
+            let deadline = Instant::now() + limits.upstream;
+            let read = self
+                .read_upstream(&mut upstream, upload, deadline, limits)
+                .await;
+            let read = match read {
                 Ok(read) => read,
-                Err(WaitError::TimedOut) => return Err(io::ErrorKind::TimedOut.into()),
+                Err(WaitError::TimedOut | WaitError::ClientSlow) => {
+                    return Err(io::ErrorKind::TimedOut.into())
+                }
                 Err(_) => return Err(io::ErrorKind::ConnectionAborted.into()),
             };
             if read == 0 {
@@ -512,11 +729,7 @@ fn response_framing(
     let mut close = false;
     for header in headers {
         if header.name.eq_ignore_ascii_case("content-length") {
-            let value = std::str::from_utf8(header.value)
-                .ok()
-                .filter(|text| !text.is_empty() && text.bytes().all(|b| b.is_ascii_digit()))
-                .and_then(|text| text.parse::<u64>().ok())
-                .ok_or(HeadError::Invalid)?;
+            let value = parse_length(header.value).ok_or(HeadError::Invalid)?;
             if length.is_some_and(|seen| seen != value) {
                 return Err(HeadError::Invalid);
             }
