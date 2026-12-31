@@ -548,6 +548,7 @@ mod tests {
 
     fn config_with(servers: Vec<ServerConfig>, unknown_host: UnknownHost) -> Config {
         Config {
+            compression: None,
             runtime: RuntimeConfig {
                 worker_threads: WorkerThreads::Fixed(1),
                 shutdown_timeout: Duration::from_secs(10),

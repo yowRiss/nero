@@ -17,13 +17,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use bytes::Bytes;
-use http::StatusCode;
+use http::{HeaderMap, StatusCode};
 
-use crate::http_util::{apply_server_header, write_head_fields};
+use crate::compress::{self, WHOLE_FILE_LIMIT};
+use crate::http_util::{apply_server_header, mime_for_path, write_head_fields};
 use crate::model::{Config, RouteConfig, ServerConfig};
 use crate::static_files::{self, Located};
 
-/// Bodies up to this size are kept in memory; larger files use `sendfile`.
+/// Bodies up to this size are kept in memory; larger files use `sendfile`,
+/// unless they are compressed.
 const INLINE_LIMIT: u64 = 32 * 1024;
 /// Process-wide bounds, divided evenly between the workers.
 const MAX_ENTRIES: usize = 2048;
@@ -141,21 +143,36 @@ impl CachedFile {
     }
 }
 
+/// Which cached files a request can use.
+#[derive(Clone, Copy)]
+pub struct Slot {
+    pub generation: u64,
+    pub server: usize,
+    /// The client takes gzip, and compression is enabled.
+    pub gzip: bool,
+}
+
+impl Slot {
+    fn index(self) -> usize {
+        self.server * 2 + usize::from(self.gzip)
+    }
+}
+
 #[derive(Default)]
 struct Cache {
     /// The configuration the entries were made with.
     generation: u64,
-    /// Indexed by server block, then by the raw request path.
-    servers: Vec<HashMap<Box<[u8]>, Arc<CachedFile>>>,
+    /// Indexed by [`Slot::index`], then by the raw request path.
+    slots: Vec<HashMap<Box<[u8]>, Arc<CachedFile>>>,
     entries: usize,
     inline_bytes: usize,
 }
 
 impl Cache {
-    fn remove(&mut self, server: usize, raw_path: &[u8]) {
+    fn remove(&mut self, slot: usize, raw_path: &[u8]) {
         if let Some(old) = self
-            .servers
-            .get_mut(server)
+            .slots
+            .get_mut(slot)
             .and_then(|map| map.remove(raw_path))
         {
             self.entries -= 1;
@@ -163,8 +180,8 @@ impl Cache {
         }
     }
 
-    fn insert(&mut self, server: usize, raw_path: &[u8], file: Arc<CachedFile>, workers: usize) {
-        self.remove(server, raw_path);
+    fn insert(&mut self, slot: usize, raw_path: &[u8], file: Arc<CachedFile>, workers: usize) {
+        self.remove(slot, raw_path);
         let max_entries = (MAX_ENTRIES / workers).max(16);
         let max_bytes = (MAX_INLINE_BYTES / workers).max(INLINE_LIMIT as usize);
         if self.entries >= max_entries || self.inline_bytes + file.inline_len() > max_bytes {
@@ -173,17 +190,18 @@ impl Cache {
                 ..Cache::default()
             };
         }
-        if self.servers.len() <= server {
-            self.servers.resize_with(server + 1, HashMap::new);
+        if self.slots.len() <= slot {
+            self.slots.resize_with(slot + 1, HashMap::new);
         }
         self.entries += 1;
         self.inline_bytes += file.inline_len();
-        self.servers[server].insert(raw_path.into(), file);
+        self.slots[slot].insert(raw_path.into(), file);
     }
 }
 
 thread_local! {
     static CACHE: RefCell<Cache> = RefCell::new(Cache::default());
+    static COMPRESSING: Arc<tokio::sync::Mutex<()>> = Arc::default();
 }
 
 /// Close files that were not requested recently.
@@ -191,7 +209,7 @@ pub fn sweep() {
     CACHE.with_borrow_mut(|cache| {
         let mut entries = 0;
         let mut inline_bytes = 0;
-        for map in &mut cache.servers {
+        for map in &mut cache.slots {
             map.retain(|_, file| {
                 let keep = file.idle_for() < IDLE_LIMIT;
                 if keep {
@@ -207,15 +225,10 @@ pub fn sweep() {
 }
 
 /// Return the cached file for a request path if it is still current.
-pub async fn lookup(
-    generation: u64,
-    server: usize,
-    raw_path: &[u8],
-    now: Instant,
-) -> Option<Arc<CachedFile>> {
+pub async fn lookup(slot: Slot, raw_path: &[u8], now: Instant) -> Option<Arc<CachedFile>> {
     let file = CACHE.with_borrow(|cache| {
-        let servers = (cache.generation == generation).then_some(&cache.servers)?;
-        servers.get(server)?.get(raw_path).cloned()
+        let slots = (cache.generation == slot.generation).then_some(&cache.slots)?;
+        slots.get(slot.index())?.get(raw_path).cloned()
     })?;
     let age = file.age(now);
     if !file.is_due(&file.validated, age, VALIDATE_INTERVAL) {
@@ -226,8 +239,8 @@ pub async fn lookup(
             || still_resolves(raw_path, &file).await);
     if !current {
         CACHE.with_borrow_mut(|cache| {
-            if cache.generation == generation {
-                cache.remove(server, raw_path);
+            if cache.generation == slot.generation {
+                cache.remove(slot.index(), raw_path);
             }
         });
         return None;
@@ -253,8 +266,7 @@ async fn still_resolves(raw_path: &[u8], file: &CachedFile) -> bool {
 /// needs the general static handler (errors, redirects, fallbacks).
 pub async fn load(
     config: &Config,
-    generation: u64,
-    server_index: usize,
+    slot: Slot,
     raw_path: &[u8],
     path: &str,
     route: &Arc<RouteConfig>,
@@ -267,30 +279,68 @@ pub async fn load(
     else {
         return None;
     };
+    let compression = config.compression.as_ref().filter(|_| slot.gzip);
+    // Read what may be compressed; most other files stay on disk.
+    let mime = mime_for_path(&mime_name, &config.http.mime_types);
+    let mime = mime.split(';').next().unwrap_or_default().trim();
+    let may_compress = compression
+        .is_some_and(|options| options.types.iter().any(|t| t.eq_ignore_ascii_case(mime)));
+    let mut read_limit = INLINE_LIMIT;
+    let mut _turn = None;
+    if may_compress {
+        read_limit = WHOLE_FILE_LIMIT;
+        // One at a time, so that a burst of requests compresses a file once.
+        _turn = Some(COMPRESSING.with(Arc::clone).lock_owned().await);
+        if let Some(file) = lookup(slot, raw_path, Instant::now()).await {
+            return Some(file);
+        }
+    }
     let (open_path, check_path) = (canonical.clone(), candidate.clone());
-    let (content, metadata) =
-        tokio::task::spawn_blocking(move || open_verified(&open_path, &check_path))
+    let (mut content, metadata) =
+        tokio::task::spawn_blocking(move || open_verified(&open_path, &check_path, read_limit))
             .await
             .ok()?
             .ok()??;
 
-    let server: &ServerConfig = &config.servers[server_index];
+    let server: &ServerConfig = &config.servers[slot.server];
     let described = static_files::describe(&metadata, &mime_name, config);
-    let head = |status: StatusCode| {
+    let headers = |status: StatusCode| {
         let mut headers = described.headers(status);
         server.headers.apply(&mut headers);
         route.headers.apply(&mut headers);
-        apply_server_header(&mut headers, config.http.server_header);
-        let mut out = Vec::with_capacity(512);
-        write_head_fields(&mut out, status, &headers);
-        (out, headers.contains_key(http::header::DATE))
+        headers
     };
-    let (ok_head, has_date) = head(StatusCode::OK);
-    let (not_modified_head, _) = head(StatusCode::NOT_MODIFIED);
+    let mut ok = headers(StatusCode::OK);
+    let mut not_modified = headers(StatusCode::NOT_MODIFIED);
+    let mut len = metadata.len();
+    if let Some(options) = &config.compression {
+        compress::negotiate_not_modified(options, slot.gzip, &mut not_modified, ok.clone());
+        if compress::negotiate(options, slot.gzip, StatusCode::OK, &mut ok) {
+            // Large files are compressed on the general path while they are sent.
+            let FileContent::Memory(body) = content else {
+                return None;
+            };
+            let level = options.level;
+            let compressed = tokio::task::spawn_blocking(move || compress::gzip(level, &body));
+            let compressed = compressed.await.ok()?;
+            len = compressed.len() as u64;
+            ok.insert(http::header::CONTENT_LENGTH, len.into());
+            content = FileContent::Memory(compressed.into());
+        }
+    }
+    let head = |status: StatusCode, headers: &mut HeaderMap| {
+        apply_server_header(headers, config.http.server_header);
+        let mut out = Vec::with_capacity(512);
+        write_head_fields(&mut out, status, headers);
+        out
+    };
+    let ok_head = head(StatusCode::OK, &mut ok);
+    let has_date = ok.contains_key(http::header::DATE);
+    let not_modified_head = head(StatusCode::NOT_MODIFIED, &mut not_modified);
     let file = Arc::new(CachedFile {
         route: route.clone(),
         content,
-        len: metadata.len(),
+        len,
         etag: described.etag,
         modified: described.modified,
         ok_head,
@@ -306,14 +356,14 @@ pub async fn load(
     if is_settled(&metadata) {
         let workers = config.runtime.worker_threads.resolve().max(1);
         CACHE.with_borrow_mut(|cache| {
-            if cache.generation < generation {
+            if cache.generation < slot.generation {
                 *cache = Cache {
-                    generation,
+                    generation: slot.generation,
                     ..Cache::default()
                 };
             }
-            if cache.generation == generation {
-                cache.insert(server_index, raw_path, file.clone(), workers);
+            if cache.generation == slot.generation {
+                cache.insert(slot.index(), raw_path, file.clone(), workers);
             }
         });
     }
@@ -324,6 +374,7 @@ pub async fn load(
 fn open_verified(
     canonical: &Path,
     candidate: &Path,
+    read_limit: u64,
 ) -> io::Result<Option<(FileContent, Metadata)>> {
     let mut file = File::open(canonical)?;
     let metadata = file.metadata()?;
@@ -331,11 +382,11 @@ fn open_verified(
     if !metadata.is_file() || FileId::of(&std::fs::metadata(candidate)?) != id {
         return Ok(None);
     }
-    if metadata.len() > INLINE_LIMIT {
+    if metadata.len() > read_limit {
         return Ok(Some((FileContent::Open(file), metadata)));
     }
     let mut body = Vec::with_capacity(metadata.len() as usize + 1);
-    (&mut file).take(INLINE_LIMIT + 1).read_to_end(&mut body)?;
+    (&mut file).take(read_limit + 1).read_to_end(&mut body)?;
     // Changed while it was being read: let the general handler deal with it.
     if body.len() as u64 != metadata.len() || FileId::of(&file.metadata()?) != id {
         return Ok(None);

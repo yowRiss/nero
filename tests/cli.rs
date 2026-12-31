@@ -154,7 +154,7 @@ root = "does-not-exist"
         &cfg,
         r#"
 config_version = 1
-[compression]
+[http2]
 enabled = true
 [admin]
 enabled = false

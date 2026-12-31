@@ -23,9 +23,9 @@ use serde::Deserialize;
 use crate::http_util::is_blocked_config_header;
 use crate::limit::{RateLimit, RateLimiter};
 use crate::model::{
-    AdminConfig, Config, HeaderOps, HttpConfig, Limits, LogFormat, LogLevel, LoggingConfig,
-    RouteAction, RouteConfig, RuntimeConfig, ServerConfig, Timeouts, TlsConfig, TlsMinVersion,
-    UnknownHost, UpstreamConfig, WorkerThreads,
+    AdminConfig, Compression, Config, HeaderOps, HttpConfig, Limits, LogFormat, LogLevel,
+    LoggingConfig, RouteAction, RouteConfig, RuntimeConfig, ServerConfig, Timeouts, TlsConfig,
+    TlsMinVersion, UnknownHost, UpstreamConfig, WorkerThreads,
 };
 
 /// A configuration error or warning source, formatted for humans.
@@ -85,8 +85,8 @@ struct RawConfig {
     admin: Option<RawAdmin>,
     upstreams: Option<Vec<RawUpstream>>,
     servers: Option<Vec<RawServer>>,
+    compression: Option<RawCompression>,
     // P1 tables (0.2.0).
-    compression: Option<toml::Value>,
     http2: Option<toml::Value>,
 }
 
@@ -104,6 +104,15 @@ struct RawHttp {
     trusted_proxies: Option<Vec<String>>,
     server_header: Option<bool>,
     mime_types: Option<BTreeMap<String, String>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawCompression {
+    enabled: Option<bool>,
+    min_size: Option<String>,
+    level: Option<i64>,
+    types: Option<Vec<String>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -376,13 +385,6 @@ fn wildcard_error(location: String, name: &str) -> ConfigError {
 /// 0.2.0 feature always gets the "not supported yet" message rather than a
 /// confusing secondary error.
 fn reject_p1_options(raw: &RawConfig) -> Result<(), ConfigError> {
-    if raw.compression.is_some() {
-        return Err(p1_error(
-            "compression",
-            "compression",
-            "response compression",
-        ));
-    }
     if raw.http2.is_some() {
         return Err(p1_error("http2", "http2", "HTTP/2 support"));
     }
@@ -472,6 +474,7 @@ fn build_config(
     let RawConfig {
         runtime,
         http,
+        compression,
         limits,
         timeouts,
         logging,
@@ -483,6 +486,7 @@ fn build_config(
 
     let runtime = build_runtime(runtime.unwrap_or_default())?;
     let http = build_http(http.unwrap_or_default())?;
+    let compression = build_compression(compression.unwrap_or_default())?;
     let limits = build_limits(limits.unwrap_or_default())?;
     let timeouts = build_timeouts(timeouts.unwrap_or_default())?;
     let logging = build_logging(logging.unwrap_or_default())?;
@@ -777,6 +781,7 @@ fn build_config(
     let config = Config {
         runtime,
         http,
+        compression,
         limits,
         timeouts,
         logging,
@@ -906,6 +911,74 @@ fn build_http(raw: RawHttp) -> Result<HttpConfig, ConfigError> {
         server_header,
         mime_types,
     })
+}
+
+/// Text formats, which compress well. Images, fonts, and archives do not.
+const DEFAULT_COMPRESSED_TYPES: [&str; 14] = [
+    "text/html",
+    "text/css",
+    "text/plain",
+    "text/javascript",
+    "text/markdown",
+    "text/csv",
+    "text/xml",
+    "application/javascript",
+    "application/json",
+    "application/ld+json",
+    "application/manifest+json",
+    "application/problem+json",
+    "application/xml",
+    "image/svg+xml",
+];
+
+fn build_compression(raw: RawCompression) -> Result<Option<Compression>, ConfigError> {
+    /// NERO's own error pages are smaller, so they are never compressed.
+    const LEAST_MIN_SIZE: u64 = 256;
+    let min_size = size_field(raw.min_size.as_deref(), "1KiB", "compression.min_size")?;
+    if min_size < LEAST_MIN_SIZE {
+        return Err(ConfigError::at(
+            "compression.min_size",
+            format!("`compression.min_size` must be at least {LEAST_MIN_SIZE}B"),
+            "set a larger size, for example min_size = \"1KiB\"; compressing tiny responses only costs time",
+        ));
+    }
+    let level = raw.level.unwrap_or(5);
+    if !(1..=9).contains(&level) {
+        return Err(ConfigError::at(
+            "compression.level",
+            format!("`compression.level` must be a whole number from 1 to 9 (got {level})"),
+            "set level = 5, or a lower one to use less CPU",
+        ));
+    }
+    let types = match raw.types {
+        None => DEFAULT_COMPRESSED_TYPES.map(str::to_string).to_vec(),
+        Some(types) => {
+            for (index, name) in types.iter().enumerate() {
+                let token = |part: &str| {
+                    !part.is_empty()
+                        && part
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"!#$&-^_.+".contains(&b))
+                };
+                if !name
+                    .split_once('/')
+                    .is_some_and(|(a, b)| token(a) && token(b))
+                {
+                    return Err(ConfigError::at(
+                        format!("compression.types[{index}]"),
+                        format!("\"{name}\" is not a media type"),
+                        "use a type and subtype without parameters or wildcards, e.g. \"text/html\"",
+                    ));
+                }
+            }
+            types
+        }
+    };
+    Ok(raw.enabled.unwrap_or(false).then_some(Compression {
+        min_size,
+        level: level as u32,
+        types,
+    }))
 }
 
 fn build_limits(raw: RawLimits) -> Result<Limits, ConfigError> {
@@ -2591,6 +2664,47 @@ deny_paths = ["*.bak", "*.env"]
     }
 
     #[test]
+    fn compression_is_parsed_and_checked() {
+        let dir = site_dir();
+        let root = dir.path().join("site");
+        let parse = |options: &str| {
+            let text = config_with_before(&root, &format!("[compression]\n{options}"));
+            parse_config_str_with_base(&text, dir.path())
+        };
+        let compression = |options: &str| parse(options).unwrap().0.compression.clone();
+        assert_eq!(compression(""), None);
+        assert_eq!(compression("enabled = false\nlevel = 1"), None);
+        let defaults = compression("enabled = true").unwrap();
+        assert_eq!((defaults.min_size, defaults.level), (1024, 5));
+        assert!(defaults.types.iter().any(|name| name == "application/json"));
+        let custom = "enabled = true\nmin_size = \"2KiB\"\nlevel = 9\ntypes = [\"text/x-y\"]";
+        assert_eq!(
+            compression(custom),
+            Some(Compression {
+                min_size: 2048,
+                level: 9,
+                types: vec!["text/x-y".to_string()],
+            })
+        );
+        for (options, expected) in [
+            ("level = 0", "compression.level"),
+            ("level = 10", "compression.level"),
+            ("min_size = \"255B\"", "compression.min_size"),
+            ("min_size = \"many\"", "compression.min_size"),
+            ("types = [\"text/html\", \"text\"]", "compression.types[1]"),
+            ("types = [\"text/*\"]", "compression.types[0]"),
+            (
+                "types = [\"text/html; charset=utf-8\"]",
+                "compression.types[0]",
+            ),
+        ] {
+            let err = parse(options).unwrap_err();
+            assert_eq!(location(&err), expected, "{options}");
+            assert!(!err.fix.is_empty());
+        }
+    }
+
+    #[test]
     fn rate_limits_are_parsed_and_checked() {
         let dir = site_dir();
         let root = dir.path().join("site");
@@ -2680,16 +2794,6 @@ deny_paths = ["*.bak", "*.env"]
         let dir = site_dir();
         let root = dir.path().join("site");
         let cases = [
-            (
-                "[compression]\nenabled = true",
-                "compression",
-                "compression",
-            ),
-            (
-                "[compression]\nmin_size = \"1KiB\"",
-                "compression",
-                "compression",
-            ),
             ("[http2]\nenabled = true", "http2", "http2"),
             (
                 "[[upstreams]]\nname = \"api\"\ntargets = [\"127.0.0.1:3000\"]\nstrategy = \"round_robin\"",

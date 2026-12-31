@@ -15,6 +15,7 @@ NERO is one library crate (`nero`) with thin binaries:
 | `src/server.rs` | Listener grouping and binding, accept loops, connection semaphore, TLS handshake, HTTP/1 server integration, request dispatch, access rules, header application, metrics/access-log wrappers, admin endpoints, graceful shutdown. |
 | `src/worker.rs` | Worker pool: one single-threaded Tokio runtime per worker thread, round-robin assignment. |
 | `src/fast.rs` | Linux fast path: own HTTP/1.1 loop for static `GET`/`HEAD` and proxied requests on plain and TLS connections, `sendfile`, hand-over to hyper. |
+| `src/compress.rs` | Gzip: negotiation and headers for both paths, reused compressors, streaming body for the general path. |
 | `src/limit.rs` | Token buckets per client and route, in a table of fixed size shared by all workers. |
 | `src/fast_proxy.rs` | Linux fast path for proxy routes: per-worker upstream pool, request upload, response framing, body relay. |
 | `src/file_cache.rs` | Linux per-worker cache of open files and prebuilt response heads. |
@@ -158,6 +159,7 @@ The admin listener is a separate plain-HTTP/1.1 accept loop. It serves only `GET
 - `tests/proxy.rs` — forwarding headers, hop-by-hop removal, streaming, retry behavior, upstream failures.
 - `tests/tls_https.rs` — HTTPS serving, SNI selection, 421 on Host/SNI mismatch, ALPN, TLS minimum versions, cert/key mismatch validation.
 - `tests/observability.rs` — logging and metrics/admin behavior.
+- `tests/compression.rs` — gzip on both paths, compared with each other.
 - `tests/reload.rs` — reload on both paths, also under load.
 - `tests/rate_limit.rs` — rate limits on both paths.
 - `tests/fast_body.rs` — requests with a body on the fast and the general path, compared with each other: forwarding, limits, early answers, no repeats.

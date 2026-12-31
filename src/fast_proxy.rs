@@ -26,13 +26,14 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 
+use crate::compress::{self, Gzip};
 use crate::fast::{parse_length, Connection, Facts, Next, Request, Transport, WaitError};
 use crate::framing::FramingScanner;
 use crate::http_util::{
     apply_server_header, error_response, server_header_value, write_head_fields, write_header,
     write_status_line,
 };
-use crate::model::{HeaderOps, RouteConfig, Scheme, UpstreamConfig};
+use crate::model::{RouteConfig, Scheme, UpstreamConfig};
 
 /// Buffer kept with every upstream connection.
 const HEAD_BUFFER: usize = 8 * 1024;
@@ -40,6 +41,10 @@ const HEAD_BUFFER: usize = 8 * 1024;
 const BODY_BUFFER: usize = 64 * 1024;
 /// Buffer used while a request body is relayed that did not arrive with its head.
 const UPLOAD_BUFFER: usize = 32 * 1024;
+/// While compressing, output and input collected before they are sent on. The
+/// second also bounds the work done at a stretch.
+const GATHER_OUTPUT: usize = 16 * 1024;
+const GATHER_INPUT: usize = 128 * 1024;
 /// Largest accepted upstream response head.
 const MAX_RESPONSE_HEAD: usize = 256 * 1024;
 const MAX_RESPONSE_HEADERS: usize = 128;
@@ -51,6 +56,25 @@ struct Upstream {
     buffer: Vec<u8>,
     start: usize,
     end: usize,
+}
+
+impl Upstream {
+    /// Forget the used bytes and prepare for a large body.
+    fn make_room(&mut self) {
+        self.start = 0;
+        self.end = 0;
+        if self.buffer.len() < BODY_BUFFER {
+            self.buffer.resize(BODY_BUFFER, 0);
+        }
+    }
+
+    /// Replace the used bytes with more of the body, if it is here already.
+    fn read_available(&mut self) -> bool {
+        self.make_room();
+        // The end of the stream and errors show up again on the next read.
+        self.end = self.stream.try_read(&mut self.buffer).unwrap_or(0);
+        self.end > 0
+    }
 }
 
 /// A pooled connection. `slot` counts against `max_idle_connections`.
@@ -146,6 +170,8 @@ struct ResponseHead {
     status: StatusCode,
     framing: Framing,
     reusable: bool,
+    /// Compression level, when the body is compressed on its way.
+    gzip: Option<u32>,
 }
 
 /// The part of a request body that is still on its way to the upstream after
@@ -557,7 +583,7 @@ impl<S: Transport> Connection<'_, S> {
         if status.is_informational() {
             return Ok(Some((len, None)));
         }
-        let head = response_framing(
+        let mut head = response_framing(
             status,
             parsed.version == Some(1),
             facts.request.is_head,
@@ -568,15 +594,29 @@ impl<S: Transport> Connection<'_, S> {
         let server_ops = &config.servers[facts.server].headers;
         let server_header = config.http.server_header;
         self.out.clear();
-        let has_date = if server_ops.is_empty() && route.headers.is_empty() {
+        let compression = config.compression.as_ref();
+        let as_is = server_ops.is_empty() && route.headers.is_empty() && compression.is_none();
+        let has_date = if as_is {
             write_response_head(&mut self.out, &head, parsed.headers, server_header)
         } else {
-            let ops = [server_ops, &route.headers];
-            write_response_head_with_ops(&mut self.out, &head, parsed.headers, server_header, ops)
+            let mut headers = response_headers(&head, parsed.headers);
+            server_ops.apply(&mut headers);
+            route.headers.apply(&mut headers);
+            if let Some(options) = compression {
+                let accepted = facts.request.accepts_gzip();
+                if compress::negotiate(options, accepted, status, &mut headers) {
+                    head.gzip = Some(options.level);
+                }
+            }
+            apply_server_header(&mut headers, server_header);
+            write_head_fields(&mut self.out, status, &headers);
+            headers.contains_key(DATE)
         };
         // A body that ends with the connection is sent chunked, so the client
         // can tell a complete body from a truncated one.
-        if matches!(head.framing, Framing::Chunked | Framing::UntilClose) {
+        if matches!(head.framing, Framing::Chunked | Framing::UntilClose)
+            || (head.gzip.is_some() && head.framing != Framing::Empty)
+        {
             self.out
                 .extend_from_slice(b"transfer-encoding: chunked\r\n");
         }
@@ -595,6 +635,11 @@ impl<S: Transport> Connection<'_, S> {
     ) -> io::Result<u64> {
         let mut total = 0u64;
         let mut scanner = FramingScanner::for_chunked_body(MAX_CHUNK_LINE);
+        let has_body = head.framing != Framing::Empty;
+        let mut gzip = head.gzip.filter(|_| has_body).map(Gzip::new);
+        let mut compressed = Vec::new();
+        // Input compressed since the last write to the client.
+        let mut gathered = 0;
         let mut remaining = match head.framing {
             Framing::Length(len) => len,
             _ => 0,
@@ -609,7 +654,12 @@ impl<S: Transport> Connection<'_, S> {
                     (take as usize, remaining == 0)
                 }
                 Framing::Chunked => {
-                    let take = scanner.feed(&upstream.buffer[upstream.start..upstream.end]);
+                    let received = &upstream.buffer[upstream.start..upstream.end];
+                    let take = scanner.feed_with(received, |data| {
+                        if let Some(gzip) = &mut gzip {
+                            gzip.write(data, &mut compressed);
+                        }
+                    });
                     if scanner.is_lost() {
                         return Err(io::ErrorKind::InvalidData.into());
                     }
@@ -617,10 +667,39 @@ impl<S: Transport> Connection<'_, S> {
                 }
                 Framing::UntilClose => (available, false),
             };
-            let body = upstream.start..upstream.start + take;
-            if head.framing == Framing::UntilClose && take > 0 {
-                let _ = write!(self.out, "{take:x}\r\n");
+            let mut body = upstream.start..upstream.start + take;
+            upstream.start += take;
+            if let Some(gzip) = &mut gzip {
+                if head.framing != Framing::Chunked {
+                    gzip.write(&upstream.buffer[body], &mut compressed);
+                }
+                gathered += take;
+                if done {
+                    gzip.finish(&mut compressed);
+                } else if compressed.len() < GATHER_OUTPUT
+                    && gathered < GATHER_INPUT
+                    && upstream.read_available()
+                {
+                    // Fewer and fuller chunks than one per read.
+                    continue;
+                } else if !matches!(head.framing, Framing::Length(_)) {
+                    // More may only come much later.
+                    gzip.flush(&mut compressed);
+                }
+                gathered = 0;
+                total += compressed.len() as u64;
+                self.push_chunk(&mut compressed);
+                if done {
+                    self.out.extend_from_slice(b"0\r\n\r\n");
+                }
+                body = 0..0;
+            } else {
+                total += take as u64;
+                if head.framing == Framing::UntilClose && take > 0 {
+                    let _ = write!(self.out, "{take:x}\r\n");
+                }
             }
+            let chunk_open = head.framing == Framing::UntilClose && !body.is_empty();
             let Upstream { stream, buffer, .. } = &mut upstream;
             self.write_out_while(&buffer[body], |cx, client| {
                 // Failures also show up on the next read or write.
@@ -628,20 +707,14 @@ impl<S: Transport> Connection<'_, S> {
             })
             .await?;
             self.out.clear();
-            if head.framing == Framing::UntilClose && take > 0 {
+            if chunk_open {
                 self.out.extend_from_slice(b"\r\n");
             }
-            total += take as u64;
-            upstream.start += take;
             if done {
                 break;
             }
 
-            upstream.start = 0;
-            upstream.end = 0;
-            if upstream.buffer.len() < BODY_BUFFER {
-                upstream.buffer.resize(BODY_BUFFER, 0);
-            }
+            upstream.make_room();
             let deadline = Instant::now() + limits.upstream;
             let read = self
                 .read_upstream(&mut upstream, upload, deadline, limits)
@@ -657,6 +730,11 @@ impl<S: Transport> Connection<'_, S> {
                 if head.framing != Framing::UntilClose {
                     return Err(io::ErrorKind::UnexpectedEof.into());
                 }
+                if let Some(gzip) = &mut gzip {
+                    gzip.finish(&mut compressed);
+                    total += compressed.len() as u64;
+                    self.push_chunk(&mut compressed);
+                }
                 self.out.extend_from_slice(b"0\r\n\r\n");
                 self.write_out(&[]).await?;
                 break;
@@ -667,6 +745,15 @@ impl<S: Transport> Connection<'_, S> {
             self.release(upstream, config);
         }
         Ok(total)
+    }
+
+    /// Move `data` to the output as one chunk. An empty one would end the body.
+    fn push_chunk(&mut self, data: &mut Vec<u8>) {
+        if !data.is_empty() {
+            let _ = write!(self.out, "{:x}\r\n", data.len());
+            self.out.append(data);
+            self.out.extend_from_slice(b"\r\n");
+        }
     }
 
     fn release(&self, mut upstream: Upstream, config: &UpstreamConfig) {
@@ -733,6 +820,7 @@ fn response_framing(
         status,
         framing,
         reusable: http11 && !close && framing != Framing::UntilClose,
+        gzip: None,
     })
 }
 
@@ -797,14 +885,8 @@ fn write_response_head(
     has_date
 }
 
-/// Like [`write_response_head`], with configured header changes applied.
-fn write_response_head_with_ops(
-    out: &mut Vec<u8>,
-    head: &ResponseHead,
-    headers: &[httparse::Header<'_>],
-    server_header: bool,
-    ops: [&HeaderOps; 2],
-) -> bool {
+/// Like [`write_response_head`], as a map that can be changed.
+fn response_headers(head: &ResponseHead, headers: &[httparse::Header<'_>]) -> HeaderMap {
     let mut map = HeaderMap::with_capacity(headers.len() + 4);
     for header in headers {
         if is_dropped(header.name, headers, head.status) {
@@ -821,12 +903,7 @@ fn write_response_head_with_ops(
             }
         }
     }
-    for op in ops {
-        op.apply(&mut map);
-    }
-    apply_server_header(&mut map, server_header);
-    write_head_fields(out, head.status, &map);
-    map.contains_key(DATE)
+    map
 }
 
 #[cfg(test)]

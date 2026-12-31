@@ -17,7 +17,7 @@ enum State {
     Body(u64),
     /// Reading a chunk-size line.
     ChunkSize,
-    /// Inside chunk data, including its trailing CRLF.
+    /// Inside chunk data, counting its trailing CRLF.
     ChunkData(u64),
     /// Reading trailer lines after the last chunk.
     Trailer,
@@ -99,6 +99,11 @@ impl FramingScanner {
     /// Scan the next bytes. Returns how many were used, which is less than all
     /// of them only after an error or at the end of a single chunked body.
     pub fn feed(&mut self, input: &[u8]) -> usize {
+        self.feed_with(input, |_| {})
+    }
+
+    /// Like [`FramingScanner::feed`], passing the content of chunks to `on_data`.
+    pub fn feed_with(&mut self, input: &[u8], mut on_data: impl FnMut(&[u8])) -> usize {
         let mut data = input;
         while !data.is_empty() && !self.body_done() {
             match self.state {
@@ -112,14 +117,23 @@ impl FramingScanner {
                         State::Body(left)
                     };
                 }
-                State::ChunkData(left) => {
-                    let (rest, left) = skip(data, left);
+                State::ChunkData(left) if left > 2 => {
+                    let (rest, left_content) = skip(data, left - 2);
+                    on_data(&data[..data.len() - rest.len()]);
                     data = rest;
-                    self.state = if left == 0 {
-                        State::ChunkSize
-                    } else {
-                        State::ChunkData(left)
+                    self.state = State::ChunkData(left_content + 2);
+                }
+                State::ChunkData(left) => {
+                    let (expected, next) = match left {
+                        2 => (b'\r', State::ChunkData(1)),
+                        _ => (b'\n', State::ChunkSize),
                     };
+                    if data[0] != expected {
+                        self.lose();
+                        break;
+                    }
+                    data = &data[1..];
+                    self.state = next;
                 }
                 State::Head | State::ChunkSize | State::Trailer => {
                     let newline = data.iter().position(|&b| b == b'\n');
@@ -326,6 +340,29 @@ mod tests {
         let mut scanner = FramingScanner::for_chunked_body(64);
         scanner.feed(b"xyz\r\n");
         assert!(scanner.is_lost() && !scanner.body_done());
+    }
+
+    #[test]
+    fn chunk_contents_are_reported_and_chunk_ends_are_checked() {
+        let body = b"5;x\r\nhello\r\n1\r\n \r\nA\r\n0123456789\r\n0\r\n\r\n";
+        for step in 1..=body.len() {
+            let mut scanner = FramingScanner::for_chunked_body(64);
+            let mut content = Vec::new();
+            for part in body.chunks(step) {
+                scanner.feed_with(part, |data| content.extend_from_slice(data));
+            }
+            assert_eq!(content, b"hello 0123456789", "step {step}");
+            assert!(scanner.body_done());
+        }
+        for bad in [
+            "5\r\nhelloXX0\r\n\r\n",
+            "5\r\nhello\r0\r\n\r\n",
+            "5\r\nhello\n0\r\n\r\n",
+        ] {
+            let mut scanner = FramingScanner::for_chunked_body(64);
+            scanner.feed(bad.as_bytes());
+            assert!(scanner.is_lost(), "{bad:?}");
+        }
     }
 
     #[test]

@@ -139,6 +139,30 @@ Median RPS, median p99 in parentheses; 0 errors and 0 non-2xx in all runs.
 - **Access log on** (1 KiB, output discarded): 199,037–284,012 RPS in two runs, 40,784–41,294 before.
 - Client and servers share 4 vCPUs. Differences below about 10% are not meaningful.
 
+## Rate limit, reload, and gzip (2026-12-31)
+
+Same method and machine as the next section. The build with all three features (none of them configured) against the one before them, access log on, median (range) of 5 rounds, no errors:
+
+| Scenario | | Before | After | nginx |
+| --- | --- | ---: | ---: | ---: |
+| A | CPU ms per 1,000 | 31.1 (29.9–32.3) | 31.3 (30.5–33.5) | 39.4 (38.8–39.6) |
+| | p99 ms | 0.28 (0.26–0.99) | 0.28 (0.21–0.95) | 0.31 (0.26–0.79) |
+| | RSS MiB | 10.0 | 10.8 | 26.4 |
+| B | CPU ms per 1,000 | 71.5 (69.3–74.1) | 71.8 (71.3–74.6) | 83.9 (81.1–86.7) |
+| | p99 ms | 242.07 | 242.04 | 242.10 |
+| | RSS MiB | 11.5 | 12.2 | 28.4 |
+
+Gzip at level 5, access log off, 32 connections back to back with `h2load --h1`, CPU ms per 1,000 requests, median (range) of 5 rounds:
+
+| Response | NERO | nginx |
+| --- | ---: | ---: |
+| Static JavaScript, 100 KB | 11.6 (cached; the first round compressed for every request: 1,266) | 1,147 (1,109–1,169) |
+| Proxied JSON, 2 KB | 54.4 (53.6–54.6) | **47.1** (46.0–49.0) |
+| Proxied JSON, 8 KB | 118.7 (116.6–122.7) | **102.9** (100.8–107.2) |
+| Proxied JSON, 100 KB | 1,217.9 (1,203–1,309) | 1,197.6 (1,184–1,217) |
+
+nginx used `gzip on` without `gzip_static`. For small proxied responses NERO needs 15% more CPU than nginx. The table was measured just before the last change, which only affects static files that are not cached yet; medians of the final build were 12.3, 55.5, 120.6, and 1,217.3.
+
 ## Mixed GET/POST proxy after moving bodies to the fast path (2026-12-31)
 
 Same method and machine as the section below, at `d500fb9`. "Before" is `43c210c`. CPU ms per 1,000 requests with the access log on, median (range) of 5 rounds; each row was measured with all its servers taking turns. No errors and no lost log lines in any run.

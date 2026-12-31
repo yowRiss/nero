@@ -76,7 +76,6 @@ The following options are P1 (0.2.0) features. Their presence is a validation er
 
 | Where | Option | 0.1.0 behavior |
 | --- | --- | --- |
-| top level | `[compression]` (any content) | rejected as `compression` |
 | top level | `[http2]` (any content) | rejected as `http2` |
 | `[[upstreams]]` | `strategy`, `max_connections_per_target`, `max_failures`, `fail_timeout`, `health_check` | rejected at `upstreams[i].<field>` |
 | `[[upstreams]]` | `targets` with more than one entry | rejected: `multiple upstream targets are not supported in 0.1.0` |
@@ -85,7 +84,7 @@ The following options are P1 (0.2.0) features. Their presence is a validation er
 
 What this means in practice:
 
-- No gzip/Brotli response compression (`compression.*`), no HTTP/2 and no `h2` ALPN (`http2.*`).
+- No Brotli, no HTTP/2 and no `h2` ALPN (`http2.*`).
 - No certificate expiry warning.
 - No load balancing, failover, passive/active health checks, or per-target connection limits. Each upstream has exactly one target.
 - No redirect route action. The only redirect is HTTP-to-HTTPS via `redirect_to_https` on a server block.
@@ -155,6 +154,23 @@ rate_limit = { requests_per_second = 5, burst = 10 }
 - A client is the resolved client IP described under [Access rules](#access-rules); an IPv6 client is its /64 network. **Everyone behind one public address is one client.** For 300 people on one Wi-Fi who log in at the same moment, `burst` must be at least 300 times the number of requests a login takes. If NERO runs behind another proxy or a tunnel, list that proxy in `trusted_proxies`; otherwise all visitors share one bucket.
 - The check runs after access rules and before the body size check. A route without `rate_limit` is not limited, and a limit on `/` does not apply to requests that a longer prefix handles.
 - Each limited route tracks up to 65,536 clients in a table of at most 1 MiB. When the slots a client may use are all taken, the client closest to a full bucket is forgotten. Buckets belong to one NERO process and are not shared between instances.
+
+## Compression
+
+```toml
+[compression]
+enabled = true          # default: false
+min_size = "1KiB"       # at least 256B
+level = 5               # 1 (fastest) to 9 (smallest)
+types = ["text/html", "text/css", "application/javascript", "application/json"]
+```
+
+- NERO compresses with gzip when the client accepts it, for static files and for proxied responses. Without `types` it covers common text formats: HTML, CSS, JavaScript, JSON, XML, SVG, Markdown, CSV, and plain text. Entries are media types without parameters or wildcards.
+- A response is left alone when it is smaller than `min_size`, already has a `Content-Encoding`, is a `206` or answers a request with `Range`, carries `Cache-Control: no-transform` or a digest header, or goes to an HTTP/1.0 client.
+- A compressed response has `Content-Encoding: gzip`, a weak `ETag` (`W/"..."`), and no `Accept-Ranges`. `Vary: Accept-Encoding` is sent whenever the type and size qualify, also to clients that do not accept gzip. For static files, `If-None-Match` matches either form of the `ETag`.
+- Compressed static files up to 1 MiB are cached in memory by each worker, so they are compressed once and not per request. Larger ones, and proxied responses, are compressed for every request. That costs far more CPU than sending them as they are; use a lower `level` or a shorter `types` list if the CPU is the bottleneck and the network is not.
+- Parts of a streamed response are passed on as they arrive.
+- **BREACH:** over HTTPS, the size of a compressed response can reveal secrets in it when the same response also repeats input an attacker controls. Leave types such as `text/html` out of `types`, or send `Cache-Control: no-transform` from the application, if pages contain both CSRF tokens or similar secrets and reflected input.
 
 ## Response headers
 

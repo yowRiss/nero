@@ -25,6 +25,7 @@ use tokio::sync::watch;
 use tokio::time::{Instant, Sleep};
 use tokio_rustls::server::TlsStream;
 
+use crate::compress::AcceptEncoding;
 use crate::file_cache::{self, CachedFile, FileContent};
 use crate::http_util::{
     apply_server_header, error_page, if_none_match_matches, ip_denied, normalize_path,
@@ -167,6 +168,14 @@ pub(crate) struct Request {
     has_range: bool,
     has_conditional: bool,
     has_forwarded: bool,
+    accept_encoding: AcceptEncoding,
+}
+
+impl Request {
+    /// Ranges refer to the uncompressed response.
+    pub(crate) fn accepts_gzip(&self) -> bool {
+        self.accept_encoding.gzip() && !self.has_range
+    }
 }
 
 enum Parsed {
@@ -429,15 +438,13 @@ impl<S: Transport> Connection<'_, S> {
         let target = &self.buffer[request.target.clone()];
         let raw_path = target.split(|&b| b == b'?').next().unwrap_or(target);
         let is_read = matches!(request.method, "GET" | "HEAD");
+        let slot = file_cache::Slot {
+            generation: shared.generation,
+            server: server_index,
+            gzip: config.compression.is_some() && request.accepts_gzip(),
+        };
         if is_read && !request.has_range {
-            if let Some(file) = file_cache::lookup(
-                shared.generation,
-                server_index,
-                raw_path,
-                started.into_std(),
-            )
-            .await
-            {
+            if let Some(file) = file_cache::lookup(slot, raw_path, started.into_std()).await {
                 if is_denied(&file.route, client_ip) {
                     return Ok(Next::HandOff);
                 }
@@ -463,15 +470,7 @@ impl<S: Transport> Connection<'_, S> {
         match &route.action {
             RouteAction::Static { .. } if request.has_range || !is_read => Ok(Next::HandOff),
             RouteAction::Static { .. } => {
-                let file = file_cache::load(
-                    config,
-                    shared.generation,
-                    server_index,
-                    raw_path,
-                    &path,
-                    route,
-                )
-                .await;
+                let file = file_cache::load(config, slot, raw_path, &path, route).await;
                 let Some(file) = file else {
                     return Ok(Next::HandOff);
                 };
@@ -937,6 +936,7 @@ fn parse_request(buffer: &[u8], start: usize, end: usize, max_headers: usize) ->
         has_range: false,
         has_conditional: false,
         has_forwarded: false,
+        accept_encoding: AcceptEncoding::default(),
     };
     for header in parsed.headers.iter() {
         let is = |name: &str| header.name.eq_ignore_ascii_case(name);
@@ -967,6 +967,7 @@ fn parse_request(buffer: &[u8], start: usize, end: usize, max_headers: usize) ->
             5 if is("range") => request.has_range = true,
             13 if is("if-none-match") => request.has_conditional = true,
             17 if is("if-modified-since") => request.has_conditional = true,
+            15 if is("accept-encoding") => request.accept_encoding.add(header.value),
             15 if is("x-forwarded-for") => request.has_forwarded = true,
             17 if is("x-forwarded-proto") => request.has_forwarded = true,
             _ => {}

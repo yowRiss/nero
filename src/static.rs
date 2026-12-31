@@ -23,6 +23,7 @@ use http_body::{Body, Frame, SizeHint};
 use tokio::fs::File;
 use tokio::io::{AsyncRead, AsyncSeekExt, ReadBuf};
 
+use crate::compress::FullHeaders;
 use crate::http_util::{
     body_empty, body_full, box_body, content_range, error_response, glob_match,
     if_none_match_matches, if_range_allows, is_dotfile_path, make_etag, mime_for_path,
@@ -552,6 +553,10 @@ async fn serve_file(
         let mut resp = Response::new(body_empty());
         *resp.status_mut() = StatusCode::NOT_MODIFIED;
         *resp.headers_mut() = described.headers(StatusCode::NOT_MODIFIED);
+        if config.compression.is_some() {
+            let full = FullHeaders(described.headers(StatusCode::OK));
+            resp.extensions_mut().insert(full);
+        }
         return resp;
     }
 
@@ -699,6 +704,7 @@ mod tests {
 
     fn test_config() -> Config {
         Config {
+            compression: None,
             runtime: RuntimeConfig {
                 worker_threads: WorkerThreads::Auto,
                 shutdown_timeout: Duration::from_secs(5),

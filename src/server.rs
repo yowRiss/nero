@@ -12,7 +12,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use http::header::{ALLOW, CONNECTION, CONTENT_LENGTH, HOST, LOCATION};
+use http::header::{ALLOW, CONNECTION, CONTENT_LENGTH, HOST, LOCATION, RANGE};
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, Version};
 use http_body::Body;
 use http_body_util::BodyExt;
@@ -25,6 +25,7 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 
+use crate::compress::{compress_response, AcceptEncoding, FullHeaders};
 use crate::http_util::{
     apply_server_header, body_empty, box_body, error_response, json_response, normalize_path,
     rate_limited_response, strip_body_for_head, BoxError, ResBody,
@@ -996,6 +997,11 @@ async fn handle_data_request(req: Request<Incoming>, ctx: Arc<ConnCtx>) -> Respo
     // rejected (HTTP-08). Hyper strips one of the two headers, so the IO layer
     // inspects the raw bytes.
     let ambiguous_framing = ctx.io_state.has_ambiguous_framing();
+    let compression = ctx.shared.config.compression.as_ref();
+    let accepts_gzip = compression.is_some()
+        && version == Version::HTTP_11
+        && !req.headers().contains_key(RANGE)
+        && AcceptEncoding::of(req.headers()).gzip();
 
     let resp: Response<ResBody> = 'handle: {
         let server_idx =
@@ -1050,7 +1056,7 @@ async fn handle_data_request(req: Request<Incoming>, ctx: Arc<ConnCtx>) -> Respo
             break 'handle r;
         }
 
-        let meta = RequestMeta {
+        let mut meta = RequestMeta {
             method: method.clone(),
             path: path.clone(),
             raw_path: raw_path.clone(),
@@ -1093,6 +1099,10 @@ async fn handle_data_request(req: Request<Incoming>, ctx: Arc<ConnCtx>) -> Respo
 
         match &route.action {
             RouteAction::Static { .. } => {
+                if accepts_gzip && method == Method::HEAD {
+                    // The compressed length is only known from the content.
+                    meta.method = Method::GET;
+                }
                 // For non-GET/HEAD methods without a known length, read the
                 // body in bounded form so an oversized chunked body gets 413
                 // rather than 405 (HTTP-05, RT-07).
@@ -1128,6 +1138,16 @@ async fn handle_data_request(req: Request<Incoming>, ctx: Arc<ConnCtx>) -> Respo
     }
     if let Some(r) = route {
         r.headers.apply(resp.headers_mut());
+        if let Some(FullHeaders(full)) = resp.extensions_mut().get_mut() {
+            if let Some(s) = server {
+                s.headers.apply(full);
+            }
+            r.headers.apply(full);
+        }
+        if let Some(compression) = compression {
+            let is_static = matches!(r.action, RouteAction::Static { .. });
+            resp = compress_response(compression, accepts_gzip, is_static, resp).await;
+        }
     }
     apply_server_header(resp.headers_mut(), ctx.shared.config.http.server_header);
     if method == Method::HEAD {

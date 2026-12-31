@@ -6,6 +6,7 @@
 //! all controlled by one central `nero.toml` configuration file.
 
 pub mod cli;
+pub mod compress;
 pub mod config;
 #[cfg(target_os = "linux")]
 mod fast;

@@ -33,7 +33,7 @@ done well rather than every feature of NGINX.
 - **Light.** About 6 MiB of memory when idle, and a single executable.
 
 > [!NOTE]
-> NERO is at version 0.1.0. It has 233 automated tests, but its HTTP parser has
+> NERO is at version 0.1.0. It has 263 automated tests, but its HTTP parser has
 > not been fuzzed and the 72-hour soak test has not been run. Do both before
 > exposing it to the open internet in production.
 
@@ -79,12 +79,13 @@ For HTTPS, a reverse proxy, or systemd, follow the
 | --- | --- |
 | **Static files** | `sendfile` and an open-file cache on Linux, `ETag` and `304`, byte ranges, index files, SPA fallback, dotfiles denied by default |
 | **Reverse proxy** | Connection reuse, streaming in both directions, safe retries, connect / response / idle timeouts, trusted `X-Forwarded-*` headers |
+| **Compression** | gzip for text, for static files and proxied responses, with cached results for static files |
 | **TLS** | TLS 1.2 and 1.3, certificate per host name (SNI), HTTP-to-HTTPS redirect |
 | **Routing** | Virtual hosts, longest path prefix, IP allow and deny lists, rate limits per client, limits, timeouts, and response headers per route |
 | **HTTP/1.1** | Keep-alive, limits on connections, headers, and bodies, graceful shutdown |
 | **Operations** | Reload on `SIGHUP` without closing connections, JSON or text logs, health and stats endpoints on a separate loopback listener |
 
-**Not in 0.1.0:** HTTP/2, WebSocket, compression, and load balancing. Options for them are rejected with a clear error, never
+**Not in 0.1.0:** HTTP/2, WebSocket, and load balancing. Options for them are rejected with a clear error, never
 silently ignored. See the [roadmap](#roadmap).
 
 ## Performance
@@ -362,8 +363,8 @@ configuration, run `nero check` and then `systemctl reload nero`.
 
 | Version | Scope |
 | --- | --- |
-| **0.1.0** | HTTP/1.1, static files, reverse proxy, TLS, logging, monitoring |
-| **0.2.0** | Reload on `SIGHUP`, load balancing and health checks, HTTP/2, WebSocket, gzip, rate limiting, upstream TLS |
+| **0.1.0** | HTTP/1.1, static files, reverse proxy, TLS, gzip, rate limiting, reload on `SIGHUP`, logging, monitoring |
+| **0.2.0** | Load balancing and health checks, HTTP/2, WebSocket, upstream TLS |
 | **Later** | Response caching, Brotli, multi-range responses, `io_uring`, `openat2` |
 
 ## Security

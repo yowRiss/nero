@@ -67,6 +67,17 @@ pub struct HttpConfig {
     pub mime_types: HashMap<String, String>,
 }
 
+/// `[compression]` options, when it is enabled.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Compression {
+    /// Smaller responses are sent as they are.
+    pub min_size: u64,
+    /// 1 (fastest) to 9 (smallest).
+    pub level: u32,
+    /// Media types without parameters.
+    pub types: Vec<String>,
+}
+
 /// `[limits]` options.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
@@ -280,6 +291,8 @@ impl ServerConfig {
 pub struct Config {
     pub runtime: RuntimeConfig,
     pub http: HttpConfig,
+    /// `None` when responses are not compressed.
+    pub compression: Option<Compression>,
     pub limits: Limits,
     pub timeouts: Timeouts,
     pub logging: LoggingConfig,
