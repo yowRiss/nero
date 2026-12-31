@@ -123,9 +123,15 @@ impl ProxySet {
         };
 
         let method = req.method().clone();
-        let headers =
+        let mut headers =
             proxy_request_headers(req.headers(), upstream.target, meta.client_ip, meta.scheme);
+        let has_length = req.headers().contains_key(CONTENT_LENGTH);
         let body = req.into_body();
+        if has_length && body.size_hint().exact() == Some(0) {
+            // hyper sends no length for an empty body, but some servers answer
+            // 411 to a `POST` without one.
+            headers.insert(CONTENT_LENGTH, HeaderValue::from_static("0"));
+        }
 
         // PX-08: only an idempotent request with a provably empty body is
         // replayable. Everything else is streamed exactly once.
