@@ -33,9 +33,10 @@ done well rather than every feature of NGINX.
 - **Light.** About 6 MiB of memory when idle, and a single executable.
 
 > [!NOTE]
-> NERO is at version 0.1.0. It has 263 automated tests, but its HTTP parser has
-> not been fuzzed and the 72-hour soak test has not been run. Do both before
-> exposing it to the open internet in production.
+> NERO is at version 0.1.0. It has 273 automated tests. Its parsers were
+> fuzzed for 15 minutes each and a 30-minute soak test passed, but the 72-hour
+> soak test has not been run. Run it, and fuzz for longer, before exposing NERO
+> to the open internet in production.
 
 ## Quick start
 

@@ -139,6 +139,40 @@ Median RPS, median p99 in parentheses; 0 errors and 0 non-2xx in all runs.
 - **Access log on** (1 KiB, output discarded): 199,037–284,012 RPS in two runs, 40,784–41,294 before.
 - Client and servers share 4 vCPUs. Differences below about 10% are not meaningful.
 
+## Hardening (2026-12-31)
+
+Same machine as above. All of this ran on loopback, next to a normal desktop session.
+
+**30-minute soak** (`SOAK_DURATION=30m SOAK_SAMPLE_INTERVAL=10 bash bench/soak.sh`): PASS. 3,960,000 requests at 2,200/s over 308 connections, 3 reloads, 0 errors, 0 non-2xx, 3,960,000 access records, p99 0.893 ms (proxy) and 0.264 ms (static). RSS was 9,648 KiB at the baseline, 9,456 KiB at the end, and 11,668 KiB at most. Fuzzing and tests ran at the same time for part of it. **The 72-hour soak has not been run.**
+
+**Fuzzing.** 15 minutes per target with cargo-fuzz (libFuzzer, AddressSanitizer), at most 4 KiB of input:
+
+| Target | Executions | Findings |
+| --- | ---: | --- |
+| `request` | 30.6 million | none |
+| `framing` | 8.0 million | none |
+| `path` | 32.6 million | none |
+| `response` | 13.1 million after the fix | one, fixed: the spelling of a repeated `Content-Length` |
+
+**10,000 connections**, 10,000 requests/s through the proxy (70% `POST`), access log on, 3 rounds: 36.7 ms CPU per 1,000 requests (36.0-36.9), p99 0.38 ms (0.36-0.79), 137 MiB RSS or about 13 KiB per connection, no errors, no lost log lines. NGINX was not measured in this setup.
+
+**Final build against NGINX**, scenarios A and B as below, median (range) of 5 rounds, no errors:
+
+| Scenario | | NERO | nginx |
+| --- | --- | ---: | ---: |
+| A | CPU ms per 1,000 | 31.2 (31.0-32.4) | 40.2 (39.1-40.3) |
+| | p99 ms | 0.26 (0.24-3.04) | 0.30 (0.27-0.30) |
+| | RSS MiB | 10.6 | 26.3 |
+| B | CPU ms per 1,000 | 67.7 (65.8-70.5) | 79.6 (77.2-80.7) |
+| | p99 ms | 242.07 | 242.11 |
+| | RSS MiB | 12.2 | 27.9 |
+
+**Final build against the build before all performance work**, throughput, median (quartiles) of the ratio within each of 10 rounds. Absolute numbers varied by more than a factor of two during this run, so only the ratios are given:
+
+| Static 1 KiB | with log | Static 64 KiB | Static 8 MiB | Proxy GET | with log | HTTPS 1 KiB | HTTPS 64 KiB | HTTPS 8 MiB |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 97% (93-104) | 113% (108-121) | 101% (100-105) | 100% (99-103) | 98% (95-100) | 113% (108-119) | 99% (97-102) | 101% (97-110) | 103% (102-104) |
+
 ## Rate limit, reload, and gzip (2026-12-31)
 
 Same method and machine as the next section. The build with all three features (none of them configured) against the one before them, access log on, median (range) of 5 rounds, no errors:

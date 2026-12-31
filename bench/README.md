@@ -5,7 +5,7 @@ Three scripts live here:
 | Script | What it does |
 | --- | --- |
 | [`run.sh`](run.sh) | Short, repeated throughput/latency runs for four scenarios: 1 KiB static, 64 KiB static, ~8 MiB static streaming, and a reverse proxy of the 1 KiB file through a second NERO instance. Also measures startup time and idle RSS. |
-| [`soak.sh`](soak.sh) | Sustained load against a static NERO instance with periodic `/proc` RSS/CPU sampling and a memory-stability check. Defaults to 72 hours; a short duration is a smoke test. |
+| [`soak.sh`](soak.sh) | Sustained mixed proxy and static traffic with the access log on, periodic `/proc` sampling, and a stability check. Defaults to 72 hours; a short duration is a smoke test. |
 | [`mixed.py`](mixed.py) | Mixed GET/POST traffic through the reverse proxy, NERO and nginx taking turns: CPU time per request, latency, and memory, with access logs on and off. |
 
 The latest local run is recorded in [`RESULTS.md`](RESULTS.md). Raw output from a run is written to `bench/results/<UTC timestamp>/` (ignored by Git) with `bench/results/latest` pointing at the newest run.
@@ -108,24 +108,24 @@ Every run writes `results.json` (settings, summary, and each run) and `summary.m
 
 ## Soak harness
 
-`bench/soak.sh` runs `nero-bench` for a configurable duration against a static NERO instance (1 KiB file, 64 connections, access logs off, admin disabled), sampling `/proc/<pid>/status` (`VmRSS`, `VmHWM`, threads) and `/proc/<pid>/stat` (user+system CPU ticks) every `SOAK_SAMPLE_INTERVAL` seconds into `samples.csv`. It computes CPU%, RSS baseline/last/min/max, growth, and a pass/fail check:
+`bench/soak.sh` keeps mixed traffic running for hours, with the access log on, and checks at the end that nothing failed or grew. 300 keep-alive connections send 70% `POST` (JSON, 200-1000 bytes) and 30% `GET` through a proxy route to a local upstream at 2,000 requests/s; 8 more fetch a static file at 200 requests/s. The configuration is reloaded with `SIGHUP` every 10 minutes. Memory, CPU, threads, and open files are read from `/proc` into `samples.csv`. A run passes when:
 
-- server still alive at the end;
-- zero load-generator errors and non-2xx responses;
-- at least one request;
-- last RSS is no more than `max(SOAK_MAX_GROWTH_MIB, SOAK_MAX_GROWTH_PCT% of baseline)` above the baseline (baseline is the first sample at or after `SOAK_RSS_SETTLE_SECONDS`, default 10 s).
+- the server is still alive, and there were no errors and no non-2xx responses;
+- every request has an access record, and the log has no warnings or errors;
+- the last RSS is at most 4 MiB or 10% (the larger one) above the baseline, which is the first sample after 5 minutes (after a fifth of a short run);
+- the number of open files did not grow by more than 100.
 
-The 16 MiB / 10% threshold is a heuristic for smoke tests and a backstop for a long soak, not a proven allocator-leak criterion; inspect `samples.csv` and the full `soak_summary.json`.
+The growth limit is a backstop, not proof that nothing leaks; look at the trend in `samples.csv`.
 
 ```bash
-SOAK_DURATION=60s bench/soak.sh                     # smoke test, ~60s
-SOAK_DURATION=30m SOAK_SAMPLE_INTERVAL=10 bench/soak.sh
-SOAK_DURATION=72h bench/soak.sh                     # full soak (not yet run)
+SOAK_DURATION=60s bash bench/soak.sh     # smoke test
+SOAK_DURATION=30m bash bench/soak.sh
+bash bench/soak.sh                       # 72 hours
 ```
 
-Environment: `SOAK_DURATION` (`72h` default; accepts `<number>[s|m|h]`, e.g. `60s`), `SOAK_CONNECTIONS` (64), `SOAK_SAMPLE_INTERVAL` (60 s; shortened automatically for short runs), `SOAK_WARMUP` (0 s, added to wall time), `SOAK_PORT` (18086), `SOAK_MAX_GROWTH_MIB` (16), `SOAK_MAX_GROWTH_PCT` (10), `SOAK_RSS_SETTLE_SECONDS` (10), `OFFLINE`, `SKIP_BUILD`. Output goes to `bench/results/soak-<timestamp>/` (`samples.csv`, `soak_summary.json`, `bench.json`, `bench.err`, `server.log`, `soak.txt`) with `bench/results/soak-latest` pointing at the newest run.
+The settings are described at the top of the script. Access records are counted and thrown away, because 72 hours of them would need more than 100 GB; other log lines stay in `server.log`. Output goes to `bench/results/soak-<timestamp>/`, and `bench/results/soak-latest` points at the newest run.
 
-**The full 72-hour soak has not been run in this environment.** A short smoke run is recorded in [RESULTS.md](RESULTS.md); it validates the harness, not 72-hour stability.
+**The 72-hour soak has not been run.** The 30-minute run is in [RESULTS.md](RESULTS.md).
 
 ## Comparing with NGINX and Caddy
 
@@ -177,12 +177,12 @@ A comparison **has** been run on a separate instabox Linux VM (see the "Remote c
 
 ## What is NOT yet measured
 
-- **10,000 concurrent connections** and new-connections-per-second (keep-alive off, with and without TLS). `run.sh` uses 64 connections by default; 10k connections and the associated memory-per-connection target have not been tested here.
+- **New connections per second** (keep-alive off, with and without TLS).
 - **TLS throughput/latency.** `nero-bench` is plain HTTP only; use `wrk`/`oha` with TLS support for `https://` listeners.
-- **72-hour soak.** The harness exists and a smoke run was recorded; the full soak has not been run.
+- **72-hour soak.** 30 minutes were run; the full soak was not.
 - **NGINX and Caddy comparisons.** Done on the instabox VM (see `RESULTS.md`); the local baseline run did not include them.
-- **Sustained 30-minute CPU/memory runs, peak memory, and network throughput** on a separate load-generator host.
+- **Network throughput** on a separate load-generator host.
 - **ARM64 performance.** ARM64 is built and tested in CI only; no numbers here.
-- **Monitoring overhead** (the <2% target) and pressure tests for file-descriptor exhaustion, slow clients, or fuzzing.
+- **Monitoring overhead** (the <2% target) and behavior when file descriptors run out.
 
 Any missing measurement should be added to `RESULTS.md` with the same environment details and caveats, not inferred from the existing table.

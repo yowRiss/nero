@@ -188,5 +188,5 @@ The Dockerfile needs network access during the build to fetch the Rust toolchain
 - **File descriptor limit** — NERO enforces `limits.max_connections` at accept time. Each data connection, admin connection, and pooled upstream connection uses descriptors. The sample unit sets `LimitNOFILE=65536`; the container inherits Docker's limit (usually high), check it with `ulimit -n` if in doubt.
 - **Ports** — with systemd, ports below 1024 need the capability lines in the unit (or a privileged front proxy). Ports above 1024 need no capabilities.
 - **Zero-downtime upgrades** — a reload applies configuration changes without closing connections, but a new binary needs a restart, which briefly closes the listening socket. Run several instances behind a load balancer if that matters.
-- **Soak and load** — use `bench/run.sh` and `bench/soak.sh` (see [bench/README.md](../bench/README.md)). The full 72-hour soak has not been run in this repository's baseline environment.
+- **Soak and load** — use `bench/run.sh`, `bench/mixed.py`, and `bench/soak.sh` (see [bench/README.md](../bench/README.md)). The 72-hour soak has not been run.
 - **Rollback** — keep the previous binary and configuration. Since the configuration is validated before bind, a bad restart exits 1 and systemd's `Restart=on-failure` keeps retrying; keep a known-good copy to restore quickly.

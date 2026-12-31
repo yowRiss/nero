@@ -164,6 +164,18 @@ The admin listener is a separate plain-HTTP/1.1 accept loop. It serves only `GET
 - `tests/rate_limit.rs` — rate limits on both paths.
 - `tests/fast_body.rs` — requests with a body on the fast and the general path, compared with each other: forwarding, limits, early answers, no repeats.
 - `tests/fast_path.rs` — cache freshness, mixing both paths on one connection, upstream framings, stale pooled connections, shutdown.
+- `tests/hostile.rs` — request smuggling, pipelining after a `POST`, slow and vanishing clients, upstreams that go away in the middle of a response.
+- `tests/many_connections.rs` — 10,000 open connections. Needs a hard limit of 23,000 open files (`ulimit -Hn`).
 - `tests/cli.rs` — `version`, `check` output/exit codes, `run` + `SIGTERM`.
+
+`fuzz/` has [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) targets for the request parser (`request`), the upstream response parser (`response`), message boundaries (`framing`), and `normalize_path` (`path`). The checks are in `src/fuzzing.rs`; for example, the request parser must find the same message boundary as the scanner that guards the general path. `cargo test` runs them on `fuzz/seeds`, unchanged and with random changes. To fuzz one target:
+
+```bash
+cargo install cargo-fuzz
+cd fuzz && mkdir -p corpus/request
+cargo +nightly fuzz run request corpus/request seeds/request -- -max_len=4096 -max_total_time=900
+```
+
+Copy every finding from `fuzz/artifacts` to `fuzz/seeds/<target>/regression-<what>`, so that it stays fixed.
 
 `src/*.rs` unit tests cover config parsing/validation, path normalization, header globs/rules, range/ETag parsing, TLS selection, and timeout/IO behavior. CI runs fmt, clippy with `-D warnings`, all-target tests, release build, the MSRV check, `cargo deny`, and `cargo audit` (see `.github/workflows/ci.yml`).
