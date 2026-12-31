@@ -96,6 +96,15 @@ impl FramingScanner {
         self.state == State::Head && (self.in_head || !self.line.is_empty())
     }
 
+    /// Bytes left of the current `Content-Length` body.
+    #[cfg(any(fuzzing, test))]
+    pub(crate) fn body_left(&self) -> u64 {
+        match self.state {
+            State::Body(left) => left,
+            _ => 0,
+        }
+    }
+
     /// Scan the next bytes. Returns how many were used, which is less than all
     /// of them only after an error or at the end of a single chunked body.
     pub fn feed(&mut self, input: &[u8]) -> usize {

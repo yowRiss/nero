@@ -568,28 +568,13 @@ impl<S: Transport> Connection<'_, S> {
     ) -> Result<Option<(usize, Option<ResponseHead>)>, HeadError> {
         let mut headers = [httparse::EMPTY_HEADER; MAX_RESPONSE_HEADERS];
         let mut parsed = httparse::Response::new(&mut headers);
-        let len = match parsed.parse(received) {
-            Ok(httparse::Status::Complete(len)) => len,
-            Ok(httparse::Status::Partial) => return Ok(None),
-            Err(_) => return Err(HeadError::Invalid),
-        };
-        let status = parsed
-            .code
-            .and_then(|code| StatusCode::from_u16(code).ok())
-            .ok_or(HeadError::Invalid)?;
-        // Upgrades are never requested, so 101 is a protocol error (PX-10).
-        if status == StatusCode::SWITCHING_PROTOCOLS {
-            return Err(HeadError::Invalid);
-        }
-        if status.is_informational() {
-            return Ok(Some((len, None)));
-        }
-        let mut head = response_framing(
-            status,
-            parsed.version == Some(1),
-            facts.request.is_head,
-            parsed.headers,
-        )?;
+        let (len, mut head) =
+            match parse_response_head(&mut parsed, received, facts.request.is_head)? {
+                None => return Ok(None),
+                Some((len, None)) => return Ok(Some((len, None))),
+                Some((len, Some(head))) => (len, head),
+            };
+        let status = head.status;
 
         let config = &self.shared.config;
         let server_ops = &config.servers[facts.server].headers;
@@ -787,6 +772,32 @@ impl<S: Transport> Connection<'_, S> {
     }
 }
 
+/// Parse a response head. Returns its length, and no head for interim responses.
+fn parse_response_head<'b>(
+    parsed: &mut httparse::Response<'_, 'b>,
+    received: &'b [u8],
+    is_head: bool,
+) -> Result<Option<(usize, Option<ResponseHead>)>, HeadError> {
+    let len = match parsed.parse(received) {
+        Ok(httparse::Status::Complete(len)) => len,
+        Ok(httparse::Status::Partial) => return Ok(None),
+        Err(_) => return Err(HeadError::Invalid),
+    };
+    let status = parsed
+        .code
+        .and_then(|code| StatusCode::from_u16(code).ok())
+        .ok_or(HeadError::Invalid)?;
+    // Upgrades are never requested, so 101 is a protocol error (PX-10).
+    if status == StatusCode::SWITCHING_PROTOCOLS {
+        return Err(HeadError::Invalid);
+    }
+    if status.is_informational() {
+        return Ok(Some((len, None)));
+    }
+    let head = response_framing(status, parsed.version == Some(1), is_head, parsed.headers)?;
+    Ok(Some((len, Some(head))))
+}
+
 /// Decide how the response body ends (RFC 9112 §6.3), rejecting ambiguity.
 fn response_framing(
     status: StatusCode,
@@ -906,13 +917,64 @@ fn response_headers(head: &ResponseHead, headers: &[httparse::Header<'_>]) -> He
             HeaderValue::from_bytes(header.value),
         ) {
             if name == CONTENT_LENGTH {
-                map.insert(name, value);
+                // Repeated lengths are equal, but may be spelled differently.
+                map.entry(name).or_insert(value);
             } else {
                 map.append(name, value);
             }
         }
     }
     map
+}
+
+/// Check one upstream response. Panics when a property is broken.
+#[cfg(any(fuzzing, test))]
+pub(crate) fn check_response(received: &[u8], is_head: bool) {
+    let mut fields = [httparse::EMPTY_HEADER; MAX_RESPONSE_HEADERS];
+    let mut parsed = httparse::Response::new(&mut fields);
+    let Ok(Some((len, Some(head)))) = parse_response_head(&mut parsed, received, is_head) else {
+        return;
+    };
+    assert!(len <= received.len());
+
+    // Both ways to write the head must give the client the same fields.
+    let mut copied = Vec::new();
+    write_response_head(&mut copied, &head, parsed.headers, false);
+    let mut mapped = Vec::new();
+    let map = response_headers(&head, parsed.headers);
+    write_head_fields(&mut mapped, head.status, &map);
+    if matches!(head.framing, Framing::Chunked | Framing::UntilClose) {
+        for out in [&mut copied, &mut mapped] {
+            out.extend_from_slice(b"transfer-encoding: chunked\r\n");
+        }
+    }
+    let read_back = |out: &mut Vec<u8>| {
+        out.extend_from_slice(b"\r\n");
+        let mut fields = [httparse::EMPTY_HEADER; MAX_RESPONSE_HEADERS + 1];
+        let mut client = httparse::Response::new(&mut fields);
+        let (end, seen) = parse_response_head(&mut client, out, is_head)
+            .expect("a valid head")
+            .expect("a complete head");
+        assert_eq!(end, out.len(), "the head ends early");
+        let expected = match head.framing {
+            Framing::UntilClose => Framing::Chunked,
+            other => other,
+        };
+        let seen = seen.expect("a final response");
+        assert_eq!((seen.status, seen.framing), (head.status, expected));
+        let mut fields: Vec<_> = client
+            .headers
+            .iter()
+            .map(|field| (field.name.to_ascii_lowercase(), field.value.to_vec()))
+            .collect();
+        fields.sort();
+        // Checked without the parser above, which may share its mistakes.
+        let count = |name: &str| fields.iter().filter(|(field, _)| field == name).count();
+        let framings = count("content-length") + count("transfer-encoding");
+        assert!(framings <= 1, "the client gets two framings");
+        fields
+    };
+    assert_eq!(read_back(&mut copied), read_back(&mut mapped));
 }
 
 #[cfg(test)]

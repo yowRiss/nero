@@ -1054,6 +1054,38 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Rewind<S> {
     }
 }
 
+/// Check one request against the scanner that guards the general path. Panics
+/// when a property is broken.
+#[cfg(any(fuzzing, test))]
+pub(crate) fn check_request(input: &[u8]) {
+    let Parsed::Request(request) = parse_request(input, 0, input.len(), MAX_HEADERS) else {
+        return;
+    };
+    let end = request.head.end;
+    assert!(end <= input.len());
+    for part in [&request.target, &request.host] {
+        assert!(part.start < part.end && part.end < end);
+    }
+    assert!(is_plain_target(&input[request.target.clone()]));
+
+    // The boundary must be the same for both paths, or requests can be smuggled.
+    let mut scanner = crate::framing::FramingScanner::new(usize::MAX);
+    assert_eq!(scanner.feed(&input[..end - 1]), end - 1);
+    assert_eq!(scanner.heads(), 0, "the scanner ends the head earlier");
+    scanner.feed(&input[end - 1..end]);
+    assert_eq!((scanner.heads(), scanner.ambiguous_from()), (1, None));
+    assert_eq!(scanner.body_left(), request.content_length.unwrap_or(0));
+
+    // More bytes never change a complete head, and fewer never complete it.
+    let step = (end / 16).max(1);
+    for cut in (0..end).step_by(step).chain([end - 1]) {
+        assert!(matches!(
+            parse_request(input, 0, cut, MAX_HEADERS),
+            Parsed::Partial
+        ));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

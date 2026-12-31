@@ -1,0 +1,9 @@
+POST /api/answer HTTP/1.1
+Host: x
+Content-Type: application/json
+Content-Length: 7
+Connection: keep-alive
+
+{"a":1}GET / HTTP/1.1
+Host: x
+

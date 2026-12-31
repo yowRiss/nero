@@ -43,6 +43,10 @@ rustix = { version = "1", features = ["fs", "net"] }
 rustix = { version = "1", features = ["process"] }
 tempfile = "3"
 
+[lints.rust]
+# Set by cargo-fuzz.
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(fuzzing)"] }
+
 [profile.release]
 lto = "fat"
 codegen-units = 1

@@ -15,6 +15,8 @@ mod fast_proxy;
 #[cfg(target_os = "linux")]
 mod file_cache;
 pub mod framing;
+#[cfg(all(target_os = "linux", any(fuzzing, test)))]
+pub mod fuzzing;
 pub mod http_util;
 pub mod limit;
 pub mod logger;

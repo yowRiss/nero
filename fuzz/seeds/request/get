@@ -1,0 +1,5 @@
+GET /a%20b?c=1 HTTP/1.1
+Host: example.com
+Accept-Encoding: gzip;q=0.5, br
+Range: bytes=0-1
+
