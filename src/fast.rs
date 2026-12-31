@@ -532,8 +532,8 @@ impl<S: Transport> Connection<'_, S> {
             error_page(status)
         };
         let sent = self.write_out(page.as_bytes()).await;
-        let sent = sent.map(|()| page.len() as u64);
-        self.finish_request(facts, status, sent, upstream)
+        let bytes = if sent.is_ok() { page.len() as u64 } else { 0 };
+        self.finish_request(facts, status, sent, bytes, upstream)
     }
 
     /// The server block for a `Host` value, or `None` for the general path.
@@ -623,7 +623,8 @@ impl<S: Transport> Connection<'_, S> {
             }
             FileContent::Open(_) => self.copy_open_file(file).await.map(|()| file.len),
         };
-        self.finish_request(facts, status, sent, None)
+        let bytes = *sent.as_ref().unwrap_or(&0);
+        self.finish_request(facts, status, sent.map(|_| ()), bytes, None)
     }
 
     /// Add the per-response headers and the blank line that ends the head.
@@ -637,12 +638,14 @@ impl<S: Transport> Connection<'_, S> {
         self.out.extend_from_slice(b"\r\n");
     }
 
-    /// Record metrics and the access log once a response ended.
+    /// Record metrics and the access log once a response ended. `bytes` is the
+    /// size of the body that was sent, also when it broke off.
     pub(crate) fn finish_request(
         &self,
         facts: &Facts<'_>,
         status: StatusCode,
-        sent: io::Result<u64>,
+        sent: io::Result<()>,
+        bytes: u64,
         upstream: Option<SocketAddr>,
     ) -> io::Result<Next> {
         let metrics = &self.shared.metrics;
@@ -667,7 +670,7 @@ impl<S: Transport> Connection<'_, S> {
                 method: facts.request.method,
                 path: &String::from_utf8_lossy(path),
                 status: status.as_u16(),
-                bytes: *sent.as_ref().unwrap_or(&0),
+                bytes,
                 duration: facts.started.elapsed(),
                 upstream,
             });

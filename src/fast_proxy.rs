@@ -336,11 +336,12 @@ impl<S: Transport> Connection<'_, S> {
             upstream: config.idle_timeout,
             client: route.body_read_timeout,
         };
+        let mut bytes = 0;
         let sent = self
-            .relay(upstream, &head, config, &mut upload, limits)
+            .relay(upstream, &head, config, &mut upload, limits, &mut bytes)
             .await;
         self.body_unread = upload.unread > 0;
-        self.finish_request(facts, head.status, sent, Some(config.target))
+        self.finish_request(facts, head.status, sent, bytes, Some(config.target))
     }
 
     /// Send the request once and read the response head into `self.out`.
@@ -624,7 +625,8 @@ impl<S: Transport> Connection<'_, S> {
         Ok(Some((len, Some(head))))
     }
 
-    /// Send `self.out` and stream the response body to the client.
+    /// Send `self.out` and stream the response body to the client, counting its
+    /// bytes in `total`.
     async fn relay(
         &mut self,
         mut upstream: Upstream,
@@ -632,8 +634,8 @@ impl<S: Transport> Connection<'_, S> {
         config: &UpstreamConfig,
         upload: &mut Upload,
         limits: Limits,
-    ) -> io::Result<u64> {
-        let mut total = 0u64;
+        total: &mut u64,
+    ) -> io::Result<()> {
         let mut scanner = FramingScanner::for_chunked_body(MAX_CHUNK_LINE);
         let has_body = head.framing != Framing::Empty;
         let mut gzip = head.gzip.filter(|_| has_body).map(Gzip::new);
@@ -646,6 +648,8 @@ impl<S: Transport> Connection<'_, S> {
         };
         loop {
             let available = upstream.end - upstream.start;
+            // Bytes without chunk sizes.
+            let mut content = 0;
             let (take, done) = match head.framing {
                 Framing::Empty => (0, true),
                 Framing::Length(_) => {
@@ -656,6 +660,7 @@ impl<S: Transport> Connection<'_, S> {
                 Framing::Chunked => {
                     let received = &upstream.buffer[upstream.start..upstream.end];
                     let take = scanner.feed_with(received, |data| {
+                        content += data.len() as u64;
                         if let Some(gzip) = &mut gzip {
                             gzip.write(data, &mut compressed);
                         }
@@ -687,14 +692,18 @@ impl<S: Transport> Connection<'_, S> {
                     gzip.flush(&mut compressed);
                 }
                 gathered = 0;
-                total += compressed.len() as u64;
+                *total += compressed.len() as u64;
                 self.push_chunk(&mut compressed);
                 if done {
                     self.out.extend_from_slice(b"0\r\n\r\n");
                 }
                 body = 0..0;
             } else {
-                total += take as u64;
+                *total += if head.framing == Framing::Chunked {
+                    content
+                } else {
+                    take as u64
+                };
                 if head.framing == Framing::UntilClose && take > 0 {
                     let _ = write!(self.out, "{take:x}\r\n");
                 }
@@ -732,7 +741,7 @@ impl<S: Transport> Connection<'_, S> {
                 }
                 if let Some(gzip) = &mut gzip {
                     gzip.finish(&mut compressed);
-                    total += compressed.len() as u64;
+                    *total += compressed.len() as u64;
                     self.push_chunk(&mut compressed);
                 }
                 self.out.extend_from_slice(b"0\r\n\r\n");
@@ -744,7 +753,7 @@ impl<S: Transport> Connection<'_, S> {
         if head.reusable && upstream.start == upstream.end {
             self.release(upstream, config);
         }
-        Ok(total)
+        Ok(())
     }
 
     /// Move `data` to the output as one chunk. An empty one would end the body.

@@ -199,6 +199,9 @@ impl ProxySet {
                     if timed_out && !error.is_connect() {
                         return error_response(StatusCode::REQUEST_TIMEOUT);
                     }
+                    if progress.body_failed.load(Ordering::SeqCst) {
+                        return error_response(StatusCode::BAD_REQUEST);
+                    }
                     if can_retry {
                         retries_left -= 1;
                         continue;
@@ -363,6 +366,8 @@ fn empty_req_body() -> ReqBody {
 /// therefore takes as long as it needs, while an upstream that stops reading or
 /// never answers still hits the response timeout.
 struct UploadProgress {
+    /// The client's body was malformed or broke off.
+    body_failed: AtomicBool,
     state: Mutex<UploadState>,
     resumed: Notify,
 }
@@ -376,6 +381,7 @@ struct UploadState {
 impl Default for UploadProgress {
     fn default() -> Self {
         UploadProgress {
+            body_failed: AtomicBool::new(false),
             state: Mutex::new(UploadState {
                 waiting_for_client: false,
                 since: Instant::now(),
@@ -490,7 +496,10 @@ where
                 }
                 Poll::Ready(Some(Ok(frame)))
             }
-            Poll::Ready(Some(Err(error))) => Poll::Ready(Some(Err(error.into()))),
+            Poll::Ready(Some(Err(error))) => {
+                this.progress.body_failed.store(true, Ordering::SeqCst);
+                Poll::Ready(Some(Err(error.into())))
+            }
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Pending => Poll::Pending,
         }
