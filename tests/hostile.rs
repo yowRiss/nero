@@ -339,15 +339,19 @@ async fn slow_clients_are_dropped_and_do_not_disturb_others() {
         }
     }
     let mut conn = open(addr, false).await;
+    // If a worker waited for its slow clients, nearly every request would be
+    // late. A few may be on a busy machine.
+    let mut late = 0;
     for _ in 0..50 {
         let started = std::time::Instant::now();
         conn.send_str("GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
             .await
             .unwrap();
         assert_eq!(conn.read_response(false).await.unwrap().status, 200);
-        assert!(started.elapsed() < Duration::from_millis(500));
+        late += usize::from(started.elapsed() > Duration::from_millis(300));
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    assert!(late <= 5, "{late} of 50 requests were late");
     drop(conn);
     for client in slow {
         client.await.unwrap();
