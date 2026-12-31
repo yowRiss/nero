@@ -104,12 +104,14 @@ The unit uses `User=nero`, `ExecStart=/usr/local/bin/nero run -c /etc/nero/nero.
 | `TimeoutStopSec=35` | Longer than `runtime.shutdown_timeout` (30s) so drain can finish before systemd sends `SIGKILL`. Raise both together. |
 | `AmbientCapabilities=CAP_NET_BIND_SERVICE`, `CapabilityBoundingSet=CAP_NET_BIND_SERVICE` | Lets the unprivileged user bind ports 80/443. Remove both lines if you only use high ports (for example 8080/8443) and put a TLS-terminating front end in front, or run on high ports behind a load balancer. |
 
-`ReadWritePaths` is intentionally absent: under `ProtectSystem=strict`, the configuration, certificates, and document roots are read-only, which is all NERO needs. If you deliberately need a writable directory under a protected path, allow only that directory (the unit contains a commented example). `systemctl reload nero` sends `SIGHUP`.
+`ReadWritePaths` is intentionally absent: under `ProtectSystem=strict`, the configuration, certificates, and document roots are read-only, which is all NERO needs. If you deliberately need a writable directory under a protected path, allow only that directory (the unit contains a commented example). To apply a new configuration:
 
 ```bash
 sudo -u nero nero check -c /etc/nero/nero.toml
-sudo systemctl restart nero
+sudo systemctl reload nero
 ```
+
+The reload sends `SIGHUP`. If the new configuration is rejected, NERO keeps running with the old one and logs `config.reload_failed`.
 
 During `systemctl stop`, `SIGTERM` triggers graceful shutdown: listeners stop accepting, in-flight requests drain up to `runtime.shutdown_timeout` (30s default), and the process exits 0. The admin listener reports `503 {"status":"shutting_down"}` while draining, so health checks can notice.
 

@@ -56,7 +56,7 @@ cli::main_entry
 
 A partial bind failure aborts startup before any task is spawned, so no half-bound process keeps running. The admin listener is bound after all data listeners and kept alive during the data drain.
 
-The runtime snapshot is shared via `Arc<Config>`. Nothing in request handling rereads the configuration file. Reload is not implemented (P1), so there is no swap path yet.
+The runtime snapshot is shared via `Arc<Config>`. Nothing in request handling rereads the configuration file.
 
 ## Reload
 
