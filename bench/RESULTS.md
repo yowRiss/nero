@@ -139,7 +139,51 @@ Median RPS, median p99 in parentheses; 0 errors and 0 non-2xx in all runs.
 - **Access log on** (1 KiB, output discarded): 199,037–284,012 RPS in two runs, 40,784–41,294 before.
 - Client and servers share 4 vCPUs. Differences below about 10% are not meaningful.
 
+## Mixed GET/POST proxy after moving bodies to the fast path (2026-12-31)
+
+Same method and machine as the section below, at `d500fb9`. "Before" is `43c210c`. CPU ms per 1,000 requests with the access log on, median (range) of 5 rounds; each row was measured with all its servers taking turns. No errors and no lost log lines in any run.
+
+| Change | Scenario | Before the change | After | nginx | nginx, buffered log |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Bodies on the fast path | A | 65.5 (63.0–67.0) | 38.1 (35.9–38.4) | 41.0 (40.0–43.8) | – |
+| | B | 123.5 (119.1–126.3) | 76.4 (74.8–77.7) | 79.6 (77.0–86.0) | – |
+| Access log | A | 36.5 (35.9–38.4) | 32.2 (31.1–32.5) | 40.6 (39.5–41.9) | 38.1 (36.6–39.7) |
+| | B | 77.6 (75.7–81.8) | 71.4 (69.2–71.7) | 80.2 (75.2–84.2) | 78.4 (77.1–81.0) |
+
+Final build against "Before" and nginx, access log on:
+
+| Scenario | | Before | NERO | nginx |
+| --- | --- | ---: | ---: | ---: |
+| A | p99 ms | – | 0.25 (0.20–0.28) | 0.30 (0.26–0.33) |
+| | RSS / PSS MiB | – | 9.9 / 7.7 | 26.0 / 6.6 |
+| B | p99 ms | – | 242.10 (242.06–242.16) | 242.14 (242.10–242.16) |
+| | RSS / PSS MiB | – | 11.4 / 9.1 | 28.0 / 8.5 |
+| C (`--rate 0 --upstream-delay 250`) | CPU ms per 1,000 | 62.5 (60.9–67.5) | 27.9 (26.4–30.1) | 34.0 (33.0–36.0) |
+| | p99 ms | 253.66 | 252.80 | 253.09 |
+| | RSS / PSS MiB | 22.8 / 20.4 | 11.9 / 9.5 | 28.3 / 8.6 |
+| Back to back, no delay (`--rate 0`) | requests/s | 71,343 | 132,438 | 112,872 |
+| | CPU ms per 1,000 | 43.2 (43.0–47.5) | 19.1 (17.2–19.2) | 25.4 (24.4–25.6) |
+| | p99 ms | 8.22 (7.17–17.13) | 3.90 (3.59–4.46) | 3.43 (3.27–4.59) |
+
+At full load NERO's p99 is 14% higher than nginx's, with overlapping ranges.
+
+Existing scenarios, 64 connections back to back, median requests/s of 5 rounds of 1 s, "Before" and the new build taking turns (`nero-bench`, HTTPS with `h2load --h1`):
+
+| Scenario | Before | After | |
+| --- | ---: | ---: | ---: |
+| Static, 1 KiB | 295,211 | 300,231 | 102% |
+| Static, 1 KiB, log on | 254,136 | 308,070 | 121% |
+| Static, 64 KiB | 161,385 | 160,768 | 100% |
+| Static, 8 MiB | 2,267 | 2,373 | 105% |
+| Proxy `GET`, 1 KiB | 151,060 | 157,108 | 104% |
+| Proxy `GET`, 1 KiB, log on | 135,464 | 151,365 | 112% |
+| HTTPS, 1 KiB | 252,133 | 255,011 | 101% |
+| HTTPS, 64 KiB | 43,867 | 44,550 | 102% |
+| HTTPS, 8 MiB | 398 | 396 | 99% |
+
 ## Mixed GET/POST proxy, NERO vs nginx (2026-12-31)
+
+> These numbers are from before request bodies moved to the fast path.
 
 `bench/mixed.py`, 300 connections, 70% `POST`. NERO `43c210c`, nginx 1.30.9 (Fedora), Core i3-1215U, Linux 7.3.6, server on the 4 E-cores, client and upstream on the P-cores. Median (range) of 5 rounds of 2 s after 1 s warm-up; no errors and no lost log lines in any run.
 

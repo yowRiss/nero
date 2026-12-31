@@ -14,8 +14,8 @@ NERO is one library crate (`nero`) with thin binaries:
 | `src/model.rs` | Immutable runtime snapshot types (`Config`, `ServerConfig`, `RouteConfig`, `UpstreamConfig`, `Limits`, `Timeouts`, ...), routing prefix matching, request metadata. |
 | `src/server.rs` | Listener grouping and binding, accept loops, connection semaphore, TLS handshake, HTTP/1 server integration, request dispatch, access rules, header application, metrics/access-log wrappers, admin endpoints, graceful shutdown. |
 | `src/worker.rs` | Worker pool: one single-threaded Tokio runtime per worker thread, round-robin assignment. |
-| `src/fast.rs` | Linux fast path: own HTTP/1.1 loop for bodyless `GET`/`HEAD` requests on plain and TLS connections, `sendfile`, hand-over to hyper. |
-| `src/fast_proxy.rs` | Linux fast path for proxy routes: per-worker upstream pool, response framing, body relay. |
+| `src/fast.rs` | Linux fast path: own HTTP/1.1 loop for static `GET`/`HEAD` and proxied requests on plain and TLS connections, `sendfile`, hand-over to hyper. |
+| `src/fast_proxy.rs` | Linux fast path for proxy routes: per-worker upstream pool, request upload, response framing, body relay. |
 | `src/file_cache.rs` | Linux per-worker cache of open files and prebuilt response heads. |
 | `src/http_util.rs` | Shared helpers: error/JSON responses, path normalization and percent-decoding, MIME table, host-header checks, CIDR rules, blocked/hop-by-hop header helpers, ETag/conditional/range parsing. |
 | `src/static.rs` | Static route handler: path resolution beneath the root, indexes, directory redirects, SPA fallback, validators, single range, streaming file body. |
@@ -78,12 +78,14 @@ Every connection is assigned to one worker and stays there.
 
 ### Fast path (Linux)
 
-`fast::serve` parses requests with `httparse` and answers them directly on the socket. It only accepts `GET`/`HEAD`, HTTP/1.1, exactly one `Host`, no body framing headers, `Upgrade`, or `Expect`, and a target of plain URL characters. For static routes the request must also resolve to an existing file and have no `Range`; proxy routes are handled by `fast_proxy`.
+`fast::serve` parses requests with `httparse` and answers them directly on the socket. It only accepts HTTP/1.1 with exactly one `Host`, no `Transfer-Encoding`, `Upgrade`, or `Expect`, and a target of plain URL characters. `GET` and `HEAD` must not declare a body; `POST`, `PUT`, and `PATCH` must have one valid `Content-Length`, which is optional for `DELETE`. For static routes the request must also resolve to an existing file and have no `Range`; proxy routes are handled by `fast_proxy`.
 
 Everything else (including every `4xx`, redirect, and SPA fallback) is handed to hyper **before the request is acted on or counted**: `Rewind` replays the bytes that were already read. The connection then stays on the general path. Access rules are not duplicated: both paths use `static_files::locate`, `ServerConfig::select_route`, `ip_denied`, `resolve_client_ip`, and `resolve_scheme`.
 
 - **File cache.** Entries hold the open file (or its bytes up to 32 KiB) and prebuilt `200`/`304` heads. The path is checked with `stat` at most once per millisecond; device, inode, size, mtime, and ctime must match. Full resolution and containment is repeated every second. Files changed within the last 2 seconds are not cached. Entries unused for 15 seconds are closed. Limits: 2048 files and 64 MiB of bodies in total.
 - **Bodies.** Plain connections use `sendfile`. TLS reads 64 KiB at a time from the page cache with `preadv2(RWF_NOWAIT)` and falls back to the blocking pool when the data is not cached or the file system does not support it (for example tmpfs).
+- **Request bodies.** Only for proxy routes and up to `max_body_size`; anything else is handed over. The part that arrived with the head is sent with it, the rest is streamed through a 32 KiB buffer. The upstream is watched meanwhile, so an answer that comes before the end of the body is relayed at once and both directions keep moving. If the answer ends first, both connections are closed: neither can carry another request.
+- **No repeats.** `POST`, `PATCH`, and every request with a body are sent once. Before such a request the kernel is asked whether the pooled connection is still open; if the upstream closes it at that very moment, the client gets `502`.
 - **Upstream pool.** Idle connections belong to one worker; `max_idle_connections` still bounds the sum over all workers. A pooled connection is checked for closure before use.
 
 ### General path
@@ -149,6 +151,7 @@ The admin listener is a separate plain-HTTP/1.1 accept loop. It serves only `GET
 - `tests/proxy.rs` — forwarding headers, hop-by-hop removal, streaming, retry behavior, upstream failures.
 - `tests/tls_https.rs` — HTTPS serving, SNI selection, 421 on Host/SNI mismatch, ALPN, TLS minimum versions, cert/key mismatch validation.
 - `tests/observability.rs` — logging and metrics/admin behavior.
+- `tests/fast_body.rs` — requests with a body on the fast and the general path, compared with each other: forwarding, limits, early answers, no repeats.
 - `tests/fast_path.rs` — cache freshness, mixing both paths on one connection, upstream framings, stale pooled connections, shutdown.
 - `tests/cli.rs` — `version`, `check` output/exit codes, `run` + `SIGTERM`.
 

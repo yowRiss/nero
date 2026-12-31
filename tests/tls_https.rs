@@ -941,3 +941,30 @@ proxy = "app"
     assert_eq!(get(&mut conn, "localhost", "/small.txt").await.status, 200);
     ts.stop().await;
 }
+
+#[tokio::test]
+async fn proxied_bodies_arrive_intact_over_tls() {
+    let upstream = start_upstream(|req| UpstreamReply::ok(req.body.clone())).await;
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = single_tls_config("1.2", false).replace("root = \".\"", "proxy = \"app\"")
+        + &format!(
+            "[[upstreams]]\nname = \"app\"\ntargets = [\"{}\"]\n",
+            upstream.addr
+        );
+    let ts = start_server(&cfg, dir.path()).await;
+    let mut conn = tls_connect(ts.data_addr(), "localhost").await;
+    for size in [5, 5000, 300_000, 0] {
+        let body: String = ('a'..='z').cycle().take(size).collect();
+        // Pipelined with a GET, so the end of the body must be found exactly.
+        let raw = format!(
+            "POST /up HTTP/1.1\r\nHost: localhost\r\nContent-Length: {size}\r\n\r\n{body}\
+             GET /next HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        );
+        conn.send_str(&raw).await.unwrap();
+        let response = conn.read_response(false).await.unwrap();
+        assert!(response.status == 200 && response.body == body.as_bytes());
+        assert_eq!(conn.read_response(false).await.unwrap().status, 200);
+    }
+    assert_eq!(upstream.requests.lock().unwrap().len(), 8);
+    ts.stop().await;
+}

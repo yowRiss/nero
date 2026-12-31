@@ -33,7 +33,7 @@ done well rather than every feature of NGINX.
 - **Light.** About 6 MiB of memory when idle, and a single executable.
 
 > [!NOTE]
-> NERO is at version 0.1.0. It has 218 automated tests, but its HTTP parser has
+> NERO is at version 0.1.0. It has 233 automated tests, but its HTTP parser has
 > not been fuzzed and the 72-hour soak test has not been run. Do both before
 > exposing it to the open internet in production.
 
@@ -112,9 +112,21 @@ errors and a peak of 126 MiB of memory.
   Treat differences below about 10% as a tie.
 - **The load generator matters.** With `nero-bench` instead of `wrk`, 1 KiB static
   was level (101%) and 8 MiB static was behind NGINX (88%).
-- **The lead comes from a fast path** for `GET` and `HEAD` on Linux. Requests with
-  a body, byte ranges, and other platforms take the general path, which was not
-  compared with NGINX.
+- **The lead comes from a fast path** on Linux for `GET` and `HEAD`, and for proxied
+  requests with a `Content-Length` body. Chunked bodies, byte ranges, and other
+  platforms take the general path, which uses more CPU than NGINX.
+
+**CPU time for a web application.** 300 keep-alive connections, 70% small JSON `POST`
+and 30% `GET` through the reverse proxy, access log on, CPU milliseconds per 1,000
+requests:
+
+| Load | NERO | NGINX | NGINX, buffered log |
+| --- | ---: | ---: | ---: |
+| 5,000 requests/s | **32.2** | 40.6 | 38.1 |
+| 1,100 requests/s, application takes 240 ms | **71.4** | 80.2 | 78.4 |
+
+NERO used 10–12 MiB of memory. Measured on a laptop CPU with client and server on
+separate cores; see [bench/RESULTS.md](bench/RESULTS.md).
 
 <details>
 <summary><b>Full results with p99 latency and Caddy</b></summary>
@@ -268,7 +280,7 @@ flowchart LR
     T -- yes --> H["Handshake, SNI"]
     T -- no --> P[Parse request]
     H --> P
-    P --> Q{"Simple GET or HEAD?"}
+    P --> Q{"Common request?"}
     Q -- yes --> F["Fast path"]
     Q -- no --> G["General path (hyper)"]
     F --> R["Routing and access rules"]
