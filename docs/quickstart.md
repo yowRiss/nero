@@ -325,7 +325,7 @@ The admin listener (default `127.0.0.1:9090`) must also be free. If you do not n
 
 ### Logs are missing or too quiet
 
-Access logs are on by default (`logging.access_log = true`) and are not filtered by `logging.level`; diagnostic events are filtered by level. If you set `access_log = false`, only diagnostics are emitted. Logging is asynchronous with a bounded queue (4096 records); a slow or blocked stdout can cause records to be dropped, and NERO records the drop count internally. Send NERO's stdout to your service manager rather than a blocking file if you need consistent logs.
+Access logs are on by default (`logging.access_log = true`) and are not filtered by `logging.level`; diagnostic events are filtered by level. If you set `access_log = false`, only diagnostics are emitted. Logging is asynchronous with a bounded queue (1 MiB); a slow or blocked stdout can cause records to be dropped, and NERO records the drop count internally. Send NERO's stdout to your service manager rather than a blocking file if you need consistent logs.
 
 ### Configuration changes do not apply
 

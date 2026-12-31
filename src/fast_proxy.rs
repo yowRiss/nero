@@ -260,11 +260,6 @@ impl<S: Transport> Connection<'_, S> {
         scheme: Scheme,
     ) -> io::Result<Next> {
         self.shared.metrics.record_request_received();
-        let label = if self.shared.logger.access_log_enabled() {
-            config.target.to_string()
-        } else {
-            String::new()
-        };
         let request = facts.request;
         // The start of the body, often all of it, is sent along with the head.
         let first_bytes = self.upstream_request(facts, scheme);
@@ -305,7 +300,7 @@ impl<S: Transport> Connection<'_, S> {
                 };
                 self.body_unread = upload.unread > 0;
                 facts.close |= self.body_unread;
-                return self.send_error(facts, route, status, &label).await;
+                return self.send_error(facts, route, status, config.target).await;
             }
         };
         let limits = Limits {
@@ -316,7 +311,7 @@ impl<S: Transport> Connection<'_, S> {
             .relay(upstream, &head, config, &mut upload, limits)
             .await;
         self.body_unread = upload.unread > 0;
-        self.finish_request(facts, head.status, sent, &label)
+        self.finish_request(facts, head.status, sent, Some(config.target))
     }
 
     /// Send the request once and read the response head into `self.out`.
@@ -697,7 +692,7 @@ impl<S: Transport> Connection<'_, S> {
         facts: &Facts<'_>,
         route: &RouteConfig,
         status: StatusCode,
-        label: &str,
+        target: SocketAddr,
     ) -> io::Result<Next> {
         let config = &self.shared.config;
         let mut headers = error_response(status).into_parts().0.headers;
@@ -713,7 +708,12 @@ impl<S: Transport> Connection<'_, S> {
             error_page(status)
         };
         let sent = self.write_out(page.as_bytes()).await;
-        self.finish_request(facts, status, sent.map(|()| page.len() as u64), label)
+        self.finish_request(
+            facts,
+            status,
+            sent.map(|()| page.len() as u64),
+            Some(target),
+        )
     }
 }
 

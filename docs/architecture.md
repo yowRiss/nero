@@ -24,7 +24,7 @@ NERO is one library crate (`nero`) with thin binaries:
 | `src/timeout_io.rs` | `TimeoutIo` wrapper implementing header-read/body-read/write/idle deadlines, `408` writing. |
 | `src/framing.rs` | Message-boundary scanner that finds ambiguous framing in the raw bytes, including pipelined requests. |
 | `src/metrics.rs` | Atomic counters, connection guard, request IDs, uptime. |
-| `src/logger.rs` | Bounded log queue, writer thread, JSON/text formatting, access-log gating. |
+| `src/logger.rs` | JSON/text formatting, bounded log queue, writer thread, access-log gating. |
 | `src/bin/nero-bench.rs` | Standalone keep-alive HTTP/1.1 load generator used by `bench/run.sh`; not part of the server. |
 | `tests/` | Integration tests (CLI, HTTP behavior, observability, proxy, static routes, TLS) with helpers and TLS fixtures. |
 | `bench/` | `run.sh`, `soak.sh`, results, and comparison configs. |
@@ -136,7 +136,7 @@ Each upstream gets one `hyper_util` legacy client with its own pool, connect tim
 
 The admin listener is a separate plain-HTTP/1.1 accept loop. It serves only `GET /__internal/health` and `GET /__internal/stats`; any other method is `405` with `Allow: GET`, other paths are `404`. Admin requests use the same header limits/timeouts and `Server` header rule, but they are not counted in the data metrics and produce no access records. Health reads the shared shutdown watch channel: `503` with `"status":"shutting_down"` during the drain.
 
-`Metrics` contains atomics (`requests_received`, `responses_sent`, `active_connections`, `accepted_connections`, `failed_requests`) and an atomic request-ID counter; `ConnectionGuard` updates accepted/active counts. Logging is fire-and-forget through a `SyncSender` to a bounded queue; the writer thread formats JSON or text and writes to stdout. Access records are not filtered by `logging.level`; diagnostic records are.
+`Metrics` contains atomics (`requests_received`, `responses_sent`, `active_connections`, `accepted_connections`, `failed_requests`) and an atomic request-ID counter; `ConnectionGuard` updates accepted/active counts. Logging is fire-and-forget: the calling thread formats the line and copies it to a bounded queue (1 MiB); the writer thread wakes at most every 10 ms, or when 64 KiB are waiting, and writes everything to stdout at once. Access records are not filtered by `logging.level`; diagnostic records are.
 
 ## Shutdown
 

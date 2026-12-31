@@ -28,7 +28,7 @@ use crate::http_util::{
     apply_server_header, body_empty, box_body, error_response, json_response, normalize_path,
     strip_body_for_head, BoxError, ResBody,
 };
-use crate::logger::{duration_ms, FieldValue, Logger};
+use crate::logger::{AccessRecord, FieldValue, Logger};
 use crate::metrics::{ConnectionGuard, Metrics};
 use crate::model::{
     Config, LogLevel, RequestMeta, RouteAction, RouteConfig, Scheme, ServerConfig, UnknownHost,
@@ -169,7 +169,7 @@ struct AccessSeed {
     host: String,
     method: Method,
     path: String,
-    upstream: String,
+    upstream: Option<SocketAddr>,
     started: Instant,
 }
 
@@ -743,7 +743,7 @@ async fn handle_data_request(req: Request<Incoming>, ctx: Arc<ConnCtx>) -> Respo
 
     let selected_server: Option<usize>;
     let mut selected_route: Option<Arc<RouteConfig>> = None;
-    let mut upstream_label = "-".to_string();
+    let mut upstream_target = None;
     // Requests that carry both Content-Length and Transfer-Encoding are
     // rejected (HTTP-08). Hyper strips one of the two headers, so the IO layer
     // inspects the raw bytes.
@@ -856,7 +856,7 @@ async fn handle_data_request(req: Request<Incoming>, ctx: Arc<ConnCtx>) -> Respo
                 }
             }
             RouteAction::Proxy { upstream } => {
-                upstream_label = upstream.target.to_string();
+                upstream_target = Some(upstream.target);
                 let (parts, body) = req.into_parts();
                 let watched = WatchBody::new(body, ctx.io_state.clone());
                 let req = Request::from_parts(parts, watched);
@@ -898,7 +898,7 @@ async fn handle_data_request(req: Request<Incoming>, ctx: Arc<ConnCtx>) -> Respo
         host: access_host,
         method,
         path: access_path,
-        upstream: upstream_label,
+        upstream: upstream_target,
         started: start,
     };
     wrap_counting(resp, info, ctx)
@@ -1108,33 +1108,6 @@ pub(crate) fn resolve_client_ip(peer: IpAddr, headers: &HeaderMap, trusted: &[Ip
 // Response body wrappers
 // ---------------------------------------------------------------------------
 
-/// One access-log entry.
-pub(crate) struct AccessRecord<'a> {
-    pub(crate) request_id: u64,
-    pub(crate) client_ip: IpAddr,
-    pub(crate) host: String,
-    pub(crate) method: &'a str,
-    pub(crate) path: String,
-    pub(crate) status: StatusCode,
-    pub(crate) bytes: u64,
-    pub(crate) duration: Duration,
-    pub(crate) upstream: String,
-}
-
-pub(crate) fn log_access(logger: &Logger, record: AccessRecord<'_>) {
-    logger.access(vec![
-        ("request_id", FieldValue::U64(record.request_id)),
-        ("client_ip", FieldValue::from(record.client_ip.to_string())),
-        ("host", FieldValue::from(record.host)),
-        ("method", FieldValue::from(record.method)),
-        ("path", FieldValue::from(record.path)),
-        ("status", FieldValue::U64(record.status.as_u16() as u64)),
-        ("bytes", FieldValue::U64(record.bytes)),
-        ("duration_ms", FieldValue::F64(duration_ms(record.duration))),
-        ("upstream", FieldValue::from(record.upstream)),
-    ]);
-}
-
 /// Streams a response body while counting bytes and recording metrics/access
 /// logs once the body finishes (or the stream is dropped).
 struct CountingBody {
@@ -1158,24 +1131,17 @@ impl CountingBody {
         if count_response {
             self.metrics.record_response_sent();
         }
-        // Building the record allocates several strings, so skip it entirely
-        // when access logging is disabled.
-        if self.logger.access_log_enabled() {
-            log_access(
-                &self.logger,
-                AccessRecord {
-                    request_id: self.info.request_id,
-                    client_ip: self.info.client_ip,
-                    host: self.info.host.clone(),
-                    method: self.info.method.as_str(),
-                    path: self.info.path.clone(),
-                    status: self.status,
-                    bytes: self.bytes,
-                    duration: self.info.started.elapsed(),
-                    upstream: self.info.upstream.clone(),
-                },
-            );
-        }
+        self.logger.access(&AccessRecord {
+            request_id: self.info.request_id,
+            client_ip: self.info.client_ip,
+            host: &self.info.host,
+            method: self.info.method.as_str(),
+            path: &self.info.path,
+            status: self.status.as_u16(),
+            bytes: self.bytes,
+            duration: self.info.started.elapsed(),
+            upstream: self.info.upstream,
+        });
         self.state.response_done();
     }
 }

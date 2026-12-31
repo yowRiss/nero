@@ -9,7 +9,7 @@
 
 use std::future::{poll_fn, Future};
 use std::io::{self, IoSlice};
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::ops::Range;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -29,12 +29,9 @@ use crate::file_cache::{self, CachedFile, FileContent};
 use crate::http_util::{
     if_none_match_matches, ip_denied, normalize_path, not_modified_since, write_date,
 };
-use crate::logger::FieldValue;
+use crate::logger::{AccessRecord, FieldValue};
 use crate::model::{LogLevel, RouteAction, RouteConfig, Scheme, UnknownHost};
-use crate::server::{
-    log_access, parse_host_header, resolve_client_ip, resolve_scheme, AccessRecord, ListenerInfo,
-    Shared,
-};
+use crate::server::{parse_host_header, resolve_client_ip, resolve_scheme, ListenerInfo, Shared};
 
 /// Initial request buffer; most request heads fit.
 const READ_BUFFER: usize = 4096;
@@ -546,7 +543,7 @@ impl<S: Transport> Connection<'_, S> {
             }
             FileContent::Open(_) => self.copy_open_file(file).await.map(|()| file.len),
         };
-        self.finish_request(facts, status, sent, "-")
+        self.finish_request(facts, status, sent, None)
     }
 
     /// Add the per-response headers and the blank line that ends the head.
@@ -566,7 +563,7 @@ impl<S: Transport> Connection<'_, S> {
         facts: &Facts<'_>,
         status: StatusCode,
         sent: io::Result<u64>,
-        upstream: &str,
+        upstream: Option<SocketAddr>,
     ) -> io::Result<Next> {
         let metrics = &self.shared.metrics;
         if sent.is_ok() {
@@ -576,27 +573,24 @@ impl<S: Transport> Connection<'_, S> {
             metrics.record_failed_request();
         }
         if self.shared.logger.access_log_enabled() {
-            let text = |range: &Range<usize>| {
-                String::from_utf8_lossy(&self.buffer[range.clone()]).into_owned()
-            };
-            let mut path = text(&facts.request.target);
-            if path.ends_with('?') && path.matches('?').count() == 1 {
-                path.pop();
+            let mut path = self.target(facts.request);
+            // An empty query is not logged, as on the general path.
+            if let Some(rest) = path.strip_suffix(b"?") {
+                if !rest.contains(&b'?') {
+                    path = rest;
+                }
             }
-            log_access(
-                &self.shared.logger,
-                AccessRecord {
-                    request_id: metrics.next_request_id(),
-                    client_ip: facts.client_ip,
-                    host: text(&facts.request.host),
-                    method: facts.request.method,
-                    path,
-                    status,
-                    bytes: *sent.as_ref().unwrap_or(&0),
-                    duration: facts.started.elapsed(),
-                    upstream: upstream.to_string(),
-                },
-            );
+            self.shared.logger.access(&AccessRecord {
+                request_id: metrics.next_request_id(),
+                client_ip: facts.client_ip,
+                host: &String::from_utf8_lossy(self.host(facts.request)),
+                method: facts.request.method,
+                path: &String::from_utf8_lossy(path),
+                status: status.as_u16(),
+                bytes: *sent.as_ref().unwrap_or(&0),
+                duration: facts.started.elapsed(),
+                upstream,
+            });
         }
         sent?;
         Ok(if facts.close {
