@@ -17,8 +17,8 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::{Buf, Bytes};
-use http::header::{HeaderName, IF_MODIFIED_SINCE, IF_NONE_MATCH};
-use http::{HeaderMap, HeaderValue, StatusCode};
+use http::header::{HeaderName, DATE, IF_MODIFIED_SINCE, IF_NONE_MATCH};
+use http::{HeaderMap, HeaderValue, Response, StatusCode};
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, Interest, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
@@ -27,7 +27,8 @@ use tokio_rustls::server::TlsStream;
 
 use crate::file_cache::{self, CachedFile, FileContent};
 use crate::http_util::{
-    if_none_match_matches, ip_denied, normalize_path, not_modified_since, write_date,
+    apply_server_header, error_page, if_none_match_matches, ip_denied, normalize_path,
+    not_modified_since, rate_limited_response, write_date, write_head_fields, ResBody,
 };
 use crate::logger::{AccessRecord, FieldValue};
 use crate::model::{LogLevel, RouteAction, RouteConfig, Scheme, UnknownHost};
@@ -424,6 +425,9 @@ impl<S: Transport> Connection<'_, S> {
                 if is_denied(&file.route, client_ip) {
                     return Ok(Next::HandOff);
                 }
+                if let Err(retry_after) = check_rate(&file.route, &facts) {
+                    return self.refuse(&mut facts, &file.route, retry_after).await;
+                }
                 return self.send_file(&facts, &file).await;
             }
         }
@@ -443,10 +447,14 @@ impl<S: Transport> Connection<'_, S> {
         match &route.action {
             RouteAction::Static { .. } if request.has_range || !is_read => Ok(Next::HandOff),
             RouteAction::Static { .. } => {
-                match file_cache::load(config, server_index, raw_path, &path, route).await {
-                    Some(file) => self.send_file(&facts, &file).await,
-                    None => Ok(Next::HandOff),
+                let file = file_cache::load(config, server_index, raw_path, &path, route).await;
+                let Some(file) = file else {
+                    return Ok(Next::HandOff);
+                };
+                if let Err(retry_after) = check_rate(route, &facts) {
+                    return self.refuse(&mut facts, route, retry_after).await;
                 }
+                self.send_file(&facts, &file).await
             }
             // The general path answers 413 without contacting the upstream.
             RouteAction::Proxy { .. }
@@ -455,9 +463,54 @@ impl<S: Transport> Connection<'_, S> {
                 Ok(Next::HandOff)
             }
             RouteAction::Proxy { upstream } => {
+                if let Err(retry_after) = check_rate(route, &facts) {
+                    return self.refuse(&mut facts, route, retry_after).await;
+                }
                 self.proxy(&mut facts, route, upstream, scheme).await
             }
         }
+    }
+
+    /// Answer `429`, without contacting the upstream.
+    async fn refuse(
+        &mut self,
+        facts: &mut Facts<'_>,
+        route: &RouteConfig,
+        retry_after: u64,
+    ) -> io::Result<Next> {
+        self.shared.metrics.record_request_received();
+        let length = facts.request.content_length.unwrap_or(0);
+        self.body_unread = length > self.buffered_body(facts.request).len() as u64;
+        facts.close |= self.body_unread;
+        let response = rate_limited_response(retry_after);
+        self.send_error(facts, route, response, None).await
+    }
+
+    /// Send a generated error page.
+    pub(crate) async fn send_error(
+        &mut self,
+        facts: &Facts<'_>,
+        route: &RouteConfig,
+        response: Response<ResBody>,
+        upstream: Option<SocketAddr>,
+    ) -> io::Result<Next> {
+        let config = &self.shared.config;
+        let status = response.status();
+        let mut headers = response.into_parts().0.headers;
+        config.servers[facts.server].headers.apply(&mut headers);
+        route.headers.apply(&mut headers);
+        apply_server_header(&mut headers, config.http.server_header);
+        self.out.clear();
+        write_head_fields(&mut self.out, status, &headers);
+        self.finish_head(!headers.contains_key(DATE), facts.close);
+        let page = if facts.request.is_head {
+            String::new()
+        } else {
+            error_page(status)
+        };
+        let sent = self.write_out(page.as_bytes()).await;
+        let sent = sent.map(|()| page.len() as u64);
+        self.finish_request(facts, status, sent, upstream)
     }
 
     /// The server block for a `Host` value, or `None` for the general path.
@@ -794,6 +847,15 @@ async fn with_timeout<T>(
         Poll::Pending
     })
     .await
+}
+
+/// Take a token of the client's rate limit. This must come after every reason to
+/// use the general path, which takes one as well. An error is the time to wait.
+fn check_rate(route: &RouteConfig, facts: &Facts<'_>) -> Result<(), u64> {
+    match &route.rate_limit {
+        Some(limiter) => limiter.check(facts.client_ip, facts.started.into_std()),
+        None => Ok(()),
+    }
 }
 
 fn is_denied(route: &RouteConfig, client_ip: IpAddr) -> bool {

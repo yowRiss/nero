@@ -8,7 +8,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use http::header::{
     CACHE_CONTROL, CONNECTION, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, HOST,
-    IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, SERVER, TE, TRAILER, TRANSFER_ENCODING, UPGRADE,
+    IF_MODIFIED_SINCE, IF_NONE_MATCH, IF_RANGE, RETRY_AFTER, SERVER, TE, TRAILER,
+    TRANSFER_ENCODING, UPGRADE,
 };
 use http::{HeaderMap, HeaderName, Response, StatusCode};
 use http_body::Body;
@@ -119,6 +120,14 @@ pub fn error_response(status: StatusCode) -> Response<ResBody> {
     );
     resp.headers_mut()
         .insert(CACHE_CONTROL, http::HeaderValue::from_static("no-store"));
+    resp
+}
+
+/// The answer to a client that used up its rate limit (RL-02).
+pub fn rate_limited_response(retry_after: u64) -> Response<ResBody> {
+    let mut resp = error_response(StatusCode::TOO_MANY_REQUESTS);
+    resp.headers_mut()
+        .insert(RETRY_AFTER, http::HeaderValue::from(retry_after));
     resp
 }
 

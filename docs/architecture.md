@@ -15,6 +15,7 @@ NERO is one library crate (`nero`) with thin binaries:
 | `src/server.rs` | Listener grouping and binding, accept loops, connection semaphore, TLS handshake, HTTP/1 server integration, request dispatch, access rules, header application, metrics/access-log wrappers, admin endpoints, graceful shutdown. |
 | `src/worker.rs` | Worker pool: one single-threaded Tokio runtime per worker thread, round-robin assignment. |
 | `src/fast.rs` | Linux fast path: own HTTP/1.1 loop for static `GET`/`HEAD` and proxied requests on plain and TLS connections, `sendfile`, hand-over to hyper. |
+| `src/limit.rs` | Token buckets per client and route, in a table of fixed size shared by all workers. |
 | `src/fast_proxy.rs` | Linux fast path for proxy routes: per-worker upstream pool, request upload, response framing, body relay. |
 | `src/file_cache.rs` | Linux per-worker cache of open files and prebuilt response heads. |
 | `src/http_util.rs` | Shared helpers: error/JSON responses, path normalization and percent-decoding, MIME table, host-header checks, CIDR rules, blocked/hop-by-hop header helpers, ETag/conditional/range parsing. |
@@ -30,7 +31,7 @@ NERO is one library crate (`nero`) with thin binaries:
 | `bench/` | `run.sh`, `soak.sh`, results, and comparison configs. |
 | `deploy/` | systemd unit and Dockerfile. |
 
-The module boundaries are close to the Technical Design's logical modules (core, http, static, proxy, tls, config, monitoring, cli), but 0.1.0 keeps them as modules in one crate. There is no `limit/` module: rate limiting is P1 and not implemented.
+The module boundaries are close to the Technical Design's logical modules (core, http, static, proxy, tls, config, monitoring, cli), but 0.1.0 keeps them as modules in one crate. Rate limiting is `src/limit.rs`.
 
 ## Startup
 
@@ -151,6 +152,7 @@ The admin listener is a separate plain-HTTP/1.1 accept loop. It serves only `GET
 - `tests/proxy.rs` — forwarding headers, hop-by-hop removal, streaming, retry behavior, upstream failures.
 - `tests/tls_https.rs` — HTTPS serving, SNI selection, 421 on Host/SNI mismatch, ALPN, TLS minimum versions, cert/key mismatch validation.
 - `tests/observability.rs` — logging and metrics/admin behavior.
+- `tests/rate_limit.rs` — rate limits on both paths.
 - `tests/fast_body.rs` — requests with a body on the fast and the general path, compared with each other: forwarding, limits, early answers, no repeats.
 - `tests/fast_path.rs` — cache freshness, mixing both paths on one connection, upstream framings, stale pooled connections, shutdown.
 - `tests/cli.rs` — `version`, `check` output/exit codes, `run` + `SIGTERM`.

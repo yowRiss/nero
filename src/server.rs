@@ -26,7 +26,7 @@ use tokio::task::{JoinHandle, JoinSet};
 
 use crate::http_util::{
     apply_server_header, body_empty, box_body, error_response, json_response, normalize_path,
-    strip_body_for_head, BoxError, ResBody,
+    rate_limited_response, strip_body_for_head, BoxError, ResBody,
 };
 use crate::logger::{AccessRecord, FieldValue, Logger};
 use crate::metrics::{ConnectionGuard, Metrics};
@@ -822,6 +822,12 @@ async fn handle_data_request(req: Request<Incoming>, ctx: Arc<ConnCtx>) -> Respo
 
         if crate::http_util::ip_denied(client_ip, &route.allow_ips, &route.deny_ips) {
             break 'handle error_response(StatusCode::FORBIDDEN);
+        }
+
+        if let Some(limiter) = &route.rate_limit {
+            if let Err(retry_after) = limiter.check(client_ip, start) {
+                break 'handle rate_limited_response(retry_after);
+            }
         }
 
         if let Some(cl) = req

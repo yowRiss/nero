@@ -13,6 +13,8 @@ use std::time::Duration;
 use http::{HeaderMap, HeaderName, HeaderValue};
 use ipnet::IpNet;
 
+use crate::limit::RateLimiter;
+
 /// Crate version reported by `nero version` and monitoring endpoints.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -206,6 +208,8 @@ pub struct RouteConfig {
     pub max_body_size: u64,
     /// Effective body-read timeout for this route.
     pub body_read_timeout: Duration,
+    /// Token buckets of this route's clients, when it has a rate limit.
+    pub rate_limit: Option<Arc<RateLimiter>>,
     /// Explicit route response timeout override (for proxy routes).
     pub response_timeout: Option<Duration>,
     /// Route-level header overrides (applied after the server headers).

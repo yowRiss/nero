@@ -70,7 +70,7 @@ The following options are P1 (0.2.0) features. Their presence is a validation er
 | `[[upstreams]]` | `strategy`, `max_connections_per_target`, `max_failures`, `fail_timeout`, `health_check` | rejected at `upstreams[i].<field>` |
 | `[[upstreams]]` | `targets` with more than one entry | rejected: `multiple upstream targets are not supported in 0.1.0` |
 | `[[servers]]` | `server_names` containing `*` | rejected: `wildcard server name ... is not supported in 0.1.0` |
-| `[[servers.routes]]` | `redirect`, `strip_prefix`, `proxy_headers`, `precompressed`, `rate_limit` | rejected at `servers[i].routes[j].<field>` |
+| `[[servers.routes]]` | `redirect`, `strip_prefix`, `proxy_headers`, `precompressed` | rejected at `servers[i].routes[j].<field>` |
 
 What this means in practice:
 
@@ -78,7 +78,7 @@ What this means in practice:
 - No reload (`SIGHUP`), and no certificate reload or expiry warning.
 - No load balancing, failover, passive/active health checks, or per-target connection limits. Each upstream has exactly one target.
 - No redirect route action. The only redirect is HTTP-to-HTTPS via `redirect_to_https` on a server block.
-- No `strip_prefix`, `proxy_headers`, or `rate_limit` on routes. Proxy requests forward the original path and query.
+- No `strip_prefix` or `proxy_headers` on routes. Proxy requests forward the original path and query.
 - No `precompressed` static files, no custom error pages, no wildcard or exact-path host matching, and no WebSocket/Upgrade forwarding. `Upgrade` is stripped on proxy requests and a `101 Switching Protocols` response from an upstream becomes `502`.
 - No shared response cache (P2). There is no caching configuration.
 - Options that do not appear in the reference are unknown keys and are rejected as such; for example there is no `tls.redirect`, `error_pages`, or `http.base_path` option.
@@ -129,6 +129,21 @@ Request processing order for a request on a data listener:
 - The client IP is the TCP peer address by default. If the peer address is contained in `http.trusted_proxies`, NERO reads all `X-Forwarded-For` header values as a chain, walks it from right to left, and uses the first address that is not itself a trusted proxy. If every entry is trusted, the leftmost entry is used; if no usable entry exists, the peer address is used. The `Forwarded` header is not used. IPv6 addresses are compared as addresses (no /64 grouping for access rules).
 - The resolved client IP is used for access rules, logs, and the `X-Forwarded-For` header sent to upstreams. A forged `X-Forwarded-For` from a peer that is not in `trusted_proxies` is ignored.
 - `deny_paths` and dotfile rules are separate file-path rules for static routes; see the previous section. A CIDR must be written with a prefix length, e.g. `"192.168.1.0/24"` or `"2001:db8::/32"`.
+
+## Rate limits
+
+```toml
+[[servers.routes]]
+path_prefix = "/login"
+proxy = "app"
+rate_limit = { requests_per_second = 5, burst = 10 }
+```
+
+- Every client has a token bucket per route. It holds `burst` tokens and gains `requests_per_second` tokens each second; a request takes one. Without a token the answer is `429 Too Many Requests` with `Retry-After` in whole seconds, and the upstream is not contacted. Both options are required and range from 1 to 1000000.
+- `burst` is the total number of requests that may arrive at once. (In NGINX, `burst` counts requests on top of the first one.)
+- A client is the resolved client IP described under [Access rules](#access-rules); an IPv6 client is its /64 network. **Everyone behind one public address is one client.** For 300 people on one Wi-Fi who log in at the same moment, `burst` must be at least 300 times the number of requests a login takes. If NERO runs behind another proxy or a tunnel, list that proxy in `trusted_proxies`; otherwise all visitors share one bucket.
+- The check runs after access rules and before the body size check. A route without `rate_limit` is not limited, and a limit on `/` does not apply to requests that a longer prefix handles.
+- Each limited route tracks up to 65,536 clients in a table of at most 1 MiB. When the slots a client may use are all taken, the client closest to a full bucket is forgotten. Buckets belong to one NERO process and are not shared between instances.
 
 ## Response headers
 

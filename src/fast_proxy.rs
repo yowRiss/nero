@@ -29,8 +29,8 @@ use tokio::time::Instant;
 use crate::fast::{parse_length, Connection, Facts, Next, Request, Transport, WaitError};
 use crate::framing::FramingScanner;
 use crate::http_util::{
-    apply_server_header, error_page, error_response, server_header_value, write_head_fields,
-    write_header, write_status_line,
+    apply_server_header, error_response, server_header_value, write_head_fields, write_header,
+    write_status_line,
 };
 use crate::model::{HeaderOps, RouteConfig, Scheme, UpstreamConfig};
 
@@ -300,7 +300,10 @@ impl<S: Transport> Connection<'_, S> {
                 };
                 self.body_unread = upload.unread > 0;
                 facts.close |= self.body_unread;
-                return self.send_error(facts, route, status, config.target).await;
+                let response = error_response(status);
+                return self
+                    .send_error(facts, route, response, Some(config.target))
+                    .await;
             }
         };
         let limits = Limits {
@@ -685,35 +688,6 @@ impl<S: Transport> Connection<'_, S> {
             _slot: slot,
         };
         POOL.with_borrow_mut(|pool| pool.entry(config.target).or_default().push(idle));
-    }
-
-    async fn send_error(
-        &mut self,
-        facts: &Facts<'_>,
-        route: &RouteConfig,
-        status: StatusCode,
-        target: SocketAddr,
-    ) -> io::Result<Next> {
-        let config = &self.shared.config;
-        let mut headers = error_response(status).into_parts().0.headers;
-        config.servers[facts.server].headers.apply(&mut headers);
-        route.headers.apply(&mut headers);
-        apply_server_header(&mut headers, config.http.server_header);
-        self.out.clear();
-        write_head_fields(&mut self.out, status, &headers);
-        self.finish_head(!headers.contains_key(DATE), facts.close);
-        let page = if facts.request.is_head {
-            String::new()
-        } else {
-            error_page(status)
-        };
-        let sent = self.write_out(page.as_bytes()).await;
-        self.finish_request(
-            facts,
-            status,
-            sent.map(|()| page.len() as u64),
-            Some(target),
-        )
     }
 }
 

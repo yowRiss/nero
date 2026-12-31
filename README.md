@@ -80,11 +80,11 @@ For HTTPS, a reverse proxy, or systemd, follow the
 | **Static files** | `sendfile` and an open-file cache on Linux, `ETag` and `304`, byte ranges, index files, SPA fallback, dotfiles denied by default |
 | **Reverse proxy** | Connection reuse, streaming in both directions, safe retries, connect / response / idle timeouts, trusted `X-Forwarded-*` headers |
 | **TLS** | TLS 1.2 and 1.3, certificate per host name (SNI), HTTP-to-HTTPS redirect |
-| **Routing** | Virtual hosts, longest path prefix, IP allow and deny lists, limits, timeouts, and response headers per route |
+| **Routing** | Virtual hosts, longest path prefix, IP allow and deny lists, rate limits per client, limits, timeouts, and response headers per route |
 | **HTTP/1.1** | Keep-alive, limits on connections, headers, and bodies, graceful shutdown |
 | **Operations** | JSON or text logs, health and stats endpoints on a separate loopback listener |
 
-**Not in 0.1.0:** HTTP/2, WebSocket, compression, load balancing, rate limiting,
+**Not in 0.1.0:** HTTP/2, WebSocket, compression, load balancing,
 and configuration reload. Options for them are rejected with a clear error, never
 silently ignored. See the [roadmap](#roadmap).
 

@@ -750,6 +750,7 @@ mod tests {
             deny_ips: Vec::new(),
             max_body_size: 1_048_576,
             body_read_timeout: Duration::from_secs(5),
+            rate_limit: None,
             response_timeout: None,
             headers: HeaderOps::default(),
         }

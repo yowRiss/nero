@@ -15,6 +15,7 @@ mod fast_proxy;
 mod file_cache;
 pub mod framing;
 pub mod http_util;
+pub mod limit;
 pub mod logger;
 pub mod metrics;
 pub mod model;

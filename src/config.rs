@@ -21,6 +21,7 @@ use ipnet::IpNet;
 use serde::Deserialize;
 
 use crate::http_util::is_blocked_config_header;
+use crate::limit::{RateLimit, RateLimiter};
 use crate::model::{
     AdminConfig, Config, HeaderOps, HttpConfig, Limits, LogFormat, LogLevel, LoggingConfig,
     RouteAction, RouteConfig, RuntimeConfig, ServerConfig, Timeouts, TlsConfig, TlsMinVersion,
@@ -200,12 +201,19 @@ struct RawRoute {
     body_read_timeout: Option<String>,
     response_timeout: Option<String>,
     headers: Option<RawHeaders>,
+    rate_limit: Option<RawRateLimit>,
     // P1 options (0.2.0).
     redirect: Option<toml::Value>,
     strip_prefix: Option<toml::Value>,
     proxy_headers: Option<toml::Value>,
     precompressed: Option<toml::Value>,
-    rate_limit: Option<toml::Value>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRateLimit {
+    requests_per_second: Option<i64>,
+    burst: Option<i64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -441,7 +449,6 @@ fn reject_p1_options(raw: &RawConfig) -> Result<(), ConfigError> {
                     &route.precompressed,
                     "precompressed static files",
                 ),
-                ("rate_limit", &route.rate_limit, "rate limiting"),
             ];
             for (field, value, feature) in p1_fields {
                 if value.is_some() {
@@ -1091,6 +1098,7 @@ fn build_route(
         body_read_timeout,
         response_timeout,
         headers,
+        rate_limit,
         ..
     } = raw;
 
@@ -1181,6 +1189,13 @@ fn build_route(
     };
 
     let headers = build_headers(headers, &format!("{location}.headers"))?;
+    let rate_limit = match rate_limit {
+        Some(raw) => {
+            let limit = build_rate_limit(raw, &format!("{location}.rate_limit"))?;
+            Some(Arc::new(RateLimiter::new(limit)))
+        }
+        None => None,
+    };
 
     Ok(RouteConfig {
         path_prefix,
@@ -1193,8 +1208,31 @@ fn build_route(
         deny_ips,
         max_body_size,
         body_read_timeout,
+        rate_limit,
         response_timeout,
         headers,
+    })
+}
+
+fn build_rate_limit(raw: RawRateLimit, location: &str) -> Result<RateLimit, ConfigError> {
+    const MAX: i64 = 1_000_000;
+    let number = |value: Option<i64>, name: &str, example: &str| {
+        let location = format!("{location}.{name}");
+        let problem = match value {
+            Some(value) if (1..=MAX).contains(&value) => return Ok(value as u32),
+            Some(value) => format!("`{name}` must be a whole number from 1 to {MAX} (got {value})"),
+            None => format!("missing required option `{name}`"),
+        };
+        let fix = "a rate limit looks like rate_limit = { requests_per_second = 5, burst = 10 }";
+        Err(ConfigError::at(
+            location,
+            problem,
+            format!("set `{name}`, for example {example}; {fix}"),
+        ))
+    };
+    Ok(RateLimit {
+        requests_per_second: number(raw.requests_per_second, "requests_per_second", "5")?,
+        burst: number(raw.burst, "burst", "10")?,
     })
 }
 
@@ -2553,6 +2591,50 @@ deny_paths = ["*.bak", "*.env"]
     }
 
     #[test]
+    fn rate_limits_are_parsed_and_checked() {
+        let dir = site_dir();
+        let root = dir.path().join("site");
+        let parse = |extra: &str| {
+            parse_config_str_with_base(&config_with_route_extra(&root, extra), dir.path())
+        };
+        let limit = |extra: &str| {
+            let (config, _) = parse(extra).unwrap();
+            let route = &config.servers[0].routes[0];
+            route.rate_limit.as_ref().map(|limiter| limiter.limit())
+        };
+        assert_eq!(limit(""), None);
+        assert_eq!(
+            limit("rate_limit = { requests_per_second = 5, burst = 10 }"),
+            Some(RateLimit {
+                requests_per_second: 5,
+                burst: 10
+            })
+        );
+        let cases = [
+            ("{ burst = 10 }", "requests_per_second"),
+            ("{ requests_per_second = 5 }", "burst"),
+            (
+                "{ requests_per_second = 0, burst = 1 }",
+                "requests_per_second",
+            ),
+            ("{ requests_per_second = 1, burst = 0 }", "burst"),
+            ("{ requests_per_second = 1, burst = 1000001 }", "burst"),
+        ];
+        for (value, field) in cases {
+            let err = parse(&format!("rate_limit = {value}")).unwrap_err();
+            let expected = format!("servers[0].routes[0].rate_limit.{field}");
+            assert_eq!(location(&err), expected, "{value}");
+            assert!(err.fix.contains(field), "{:?}", err.fix);
+        }
+        let unknown = "rate_limit = { requests_per_second = 1, burst = 1, per = \"minute\" }";
+        assert!(parse(unknown)
+            .unwrap_err()
+            .problem
+            .contains("unknown field"));
+        assert!(parse("rate_limit = 5").is_err());
+    }
+
+    #[test]
     fn integer_limits_are_range_checked() {
         let dir = site_dir();
         let root = dir.path().join("site");
@@ -2682,11 +2764,6 @@ deny_paths = ["*.bak", "*.env"]
                 "precompressed = true",
                 "servers[0].routes[0].precompressed",
                 "precompressed",
-            ),
-            (
-                "rate_limit = { requests_per_second = 5, burst = 10 }",
-                "servers[0].routes[0].rate_limit",
-                "rate_limit",
             ),
             (
                 "redirect = { to = \"https://example.com\", status = 308, preserve_path = true }",
