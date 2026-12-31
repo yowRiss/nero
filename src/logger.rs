@@ -11,7 +11,7 @@
 use std::cell::RefCell;
 use std::io::Write as _;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -166,11 +166,30 @@ fn write_queue(queue: &Queue, mut out: Box<dyn std::io::Write + Send>) {
     }
 }
 
+/// Logging settings are one byte, so a reload can change them at any time.
+const LEVELS: [LogLevel; 5] = [
+    LogLevel::Error,
+    LogLevel::Warn,
+    LogLevel::Info,
+    LogLevel::Debug,
+    LogLevel::Trace,
+];
+const LEVEL_MASK: u8 = 0x07;
+const TEXT_FORMAT: u8 = 0x10;
+const ACCESS_LOG: u8 = 0x20;
+
+fn pack_settings(cfg: &LoggingConfig) -> u8 {
+    let level = LEVELS.iter().take_while(|level| **level < cfg.level);
+    let format = match cfg.format {
+        LogFormat::Json => 0,
+        LogFormat::Text => TEXT_FORMAT,
+    };
+    level.count() as u8 | format | if cfg.access_log { ACCESS_LOG } else { 0 }
+}
+
 /// Handle to the bounded logging pipeline.
 pub struct Logger {
-    level: LogLevel,
-    format: LogFormat,
-    access_log: bool,
+    settings: AtomicU8,
     queue: Arc<Queue>,
     dropped: AtomicU64,
     writer: Mutex<Option<JoinHandle<()>>>,
@@ -179,9 +198,9 @@ pub struct Logger {
 impl std::fmt::Debug for Logger {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Logger")
-            .field("level", &self.level)
-            .field("format", &self.format)
-            .field("access_log", &self.access_log)
+            .field("level", &self.level())
+            .field("format", &self.format())
+            .field("access_log", &self.access_log_enabled())
             .field("dropped", &self.dropped.load(Ordering::Relaxed))
             .finish()
     }
@@ -202,25 +221,32 @@ impl Logger {
             .spawn(move || write_queue(&writer_queue, writer))
             .expect("failed to spawn log writer thread");
         Arc::new(Logger {
-            level: cfg.level,
-            format: cfg.format,
-            access_log: cfg.access_log,
+            settings: AtomicU8::new(pack_settings(cfg)),
             queue,
             dropped: AtomicU64::new(0),
             writer: Mutex::new(Some(handle)),
         })
     }
 
+    /// Use other settings for the records that follow.
+    pub fn configure(&self, cfg: &LoggingConfig) {
+        self.settings.store(pack_settings(cfg), Ordering::Relaxed);
+    }
+
     pub fn level(&self) -> LogLevel {
-        self.level
+        let level = usize::from(self.settings.load(Ordering::Relaxed) & LEVEL_MASK);
+        LEVELS.get(level).copied().unwrap_or(LogLevel::Trace)
     }
 
     pub fn format(&self) -> LogFormat {
-        self.format
+        match self.settings.load(Ordering::Relaxed) & TEXT_FORMAT {
+            0 => LogFormat::Json,
+            _ => LogFormat::Text,
+        }
     }
 
     pub fn access_log_enabled(&self) -> bool {
-        self.access_log
+        self.settings.load(Ordering::Relaxed) & ACCESS_LOG != 0
     }
 
     /// Number of records dropped because the queue was full.
@@ -229,7 +255,7 @@ impl Logger {
     }
 
     pub fn enabled(&self, level: LogLevel) -> bool {
-        level <= self.level
+        level <= self.level()
     }
 
     /// Enqueue a structured event if `level` is enabled. Never blocks.
@@ -249,7 +275,7 @@ impl Logger {
     /// Access records are not filtered by `logging.level` so operators can
     /// keep access logs while reducing diagnostic noise. Never blocks.
     pub fn access(&self, record: &AccessRecord<'_>) {
-        if !self.access_log {
+        if !self.access_log_enabled() {
             return;
         }
         self.enqueue(|line| {
@@ -277,7 +303,7 @@ impl Logger {
             out.clear();
             let mut line = Line {
                 out,
-                format: self.format,
+                format: self.format(),
             };
             write(&mut line);
             line.finish();

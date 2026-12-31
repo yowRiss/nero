@@ -1,6 +1,6 @@
 # Deploying NERO 0.1.0
 
-NERO is a single binary plus one TOML configuration file. It runs as an unprivileged user in the foreground, logs to stdout, and shuts down gracefully on `SIGTERM`/`SIGINT`. There is no configuration reload in 0.1.0: validate with `nero check`, then restart the process.
+NERO is a single binary plus one TOML configuration file. It runs as an unprivileged user in the foreground, logs to stdout, and shuts down gracefully on `SIGTERM`/`SIGINT`. After a configuration change, validate with `nero check` and send `SIGHUP`; see [Reload](configuration.md#reload).
 
 This guide covers a systemd deployment and a container image. It is written for production-like self-hosting; the exact package names and paths are examples, not requirements.
 
@@ -104,7 +104,7 @@ The unit uses `User=nero`, `ExecStart=/usr/local/bin/nero run -c /etc/nero/nero.
 | `TimeoutStopSec=35` | Longer than `runtime.shutdown_timeout` (30s) so drain can finish before systemd sends `SIGKILL`. Raise both together. |
 | `AmbientCapabilities=CAP_NET_BIND_SERVICE`, `CapabilityBoundingSet=CAP_NET_BIND_SERVICE` | Lets the unprivileged user bind ports 80/443. Remove both lines if you only use high ports (for example 8080/8443) and put a TLS-terminating front end in front, or run on high ports behind a load balancer. |
 
-`ReadWritePaths` is intentionally absent: under `ProtectSystem=strict`, the configuration, certificates, and document roots are read-only, which is all NERO needs. If you deliberately need a writable directory under a protected path, allow only that directory (the unit contains a commented example). NERO has no `ExecReload` and no `Reload` support in 0.1.0; sending `SIGHUP` is not handled (the default action terminates the process), so `systemctl reload nero` is not available. To apply a new configuration:
+`ReadWritePaths` is intentionally absent: under `ProtectSystem=strict`, the configuration, certificates, and document roots are read-only, which is all NERO needs. If you deliberately need a writable directory under a protected path, allow only that directory (the unit contains a commented example). `systemctl reload nero` sends `SIGHUP`.
 
 ```bash
 sudo -u nero nero check -c /etc/nero/nero.toml
@@ -122,7 +122,7 @@ During `systemctl stop`, `SIGTERM` triggers graceful shutdown: listeners stop ac
 ### Upgrading
 
 1. Build/copy the new binary and run `nero check -c /etc/nero/nero.toml` as the service user before restarting.
-2. Install the binary (for example to `/usr/local/bin/nero`), then `sudo systemctl restart nero`. There is no in-place reload; `SIGHUP` is not handled. `nero version` reports the running version only when invoked on the new binary, and `/__internal/health` includes the version the running process was built from.
+2. Install the binary (for example to `/usr/local/bin/nero`), then `sudo systemctl restart nero`. A reload does not replace the binary. `nero version` reports the running version only when invoked on the new binary, and `/__internal/health` includes the version the running process was built from.
 
 ### Permissions and security checklist
 
@@ -176,7 +176,7 @@ docker run --rm --name nero \
 - Inside the container, `root`, `tls.cert`, and `tls.key` must point at container paths (`/var/www/site`, `/etc/nero/certs/...`). Host paths in the config are meaningless inside the container.
 - Use high ports in the container (8080/8443) and publish them (`-p 80:8080 -p 443:8443` on the host if needed). The image does not grant `CAP_NET_BIND_SERVICE`; binding low ports inside the container as the unprivileged user depends on the container runtime's `net.ipv4.ip_unprivileged_port_start` setting. The example publishes only on loopback for safety; expose publicly only with a deliberate `-p 0.0.0.0:...` or a front proxy.
 - The admin listener defaults to loopback inside the container and is not reachable through published ports. Scrape it from inside the container network (for example a sidecar sharing the network namespace) or bind it to `0.0.0.0` and reach it over an internal Docker network without publishing the port. There is no authentication.
-- Logs go to stdout: `docker logs -f nero`. The container stops gracefully on `docker stop` (`SIGTERM`, with Docker's own stop timeout; make sure the timeout is longer than `runtime.shutdown_timeout`, or the process is killed before draining). NERO has no reload; recreate the container after changing the config.
+- Logs go to stdout: `docker logs -f nero`. The container stops gracefully on `docker stop` (`SIGTERM`, with Docker's own stop timeout; make sure the timeout is longer than `runtime.shutdown_timeout`, or the process is killed before draining). After changing the mounted config, run `docker kill -s HUP nero`.
 - Health check: no `HEALTHCHECK` is baked in because the admin listener is loopback-only by default and the runtime image has no HTTP client. Provide your own check in orchestration if needed (for example an exec probe from inside the container network to `127.0.0.1:9090/__internal/health`).
 
 The Dockerfile needs network access during the build to fetch the Rust toolchain image and crates (`cargo fetch --locked`), and it builds with the declared MSRV (Rust 1.85). If you use a private registry or an air-gapped build, mirror the base images and vendor the crates.
@@ -185,6 +185,6 @@ The Dockerfile needs network access during the build to fetch the Rust toolchain
 
 - **File descriptor limit** — NERO enforces `limits.max_connections` at accept time. Each data connection, admin connection, and pooled upstream connection uses descriptors. The sample unit sets `LimitNOFILE=65536`; the container inherits Docker's limit (usually high), check it with `ulimit -n` if in doubt.
 - **Ports** — with systemd, ports below 1024 need the capability lines in the unit (or a privileged front proxy). Ports above 1024 need no capabilities.
-- **Zero-downtime changes** — 0.1.0 has no reload. Restarting the unit briefs drops the listening socket and connections. If you need seamless reloads, wait for 0.2.0 or run multiple instances behind a load balancer (NERO itself does not provide one in 0.1.0).
+- **Zero-downtime upgrades** — a reload applies configuration changes without closing connections, but a new binary needs a restart, which briefly closes the listening socket. Run several instances behind a load balancer if that matters.
 - **Soak and load** — use `bench/run.sh` and `bench/soak.sh` (see [bench/README.md](../bench/README.md)). The full 72-hour soak has not been run in this repository's baseline environment.
 - **Rollback** — keep the previous binary and configuration. Since the configuration is validated before bind, a bad restart exits 1 and systemd's `Restart=on-failure` keeps retrying; keep a known-good copy to restore quickly.

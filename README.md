@@ -82,10 +82,9 @@ For HTTPS, a reverse proxy, or systemd, follow the
 | **TLS** | TLS 1.2 and 1.3, certificate per host name (SNI), HTTP-to-HTTPS redirect |
 | **Routing** | Virtual hosts, longest path prefix, IP allow and deny lists, rate limits per client, limits, timeouts, and response headers per route |
 | **HTTP/1.1** | Keep-alive, limits on connections, headers, and bodies, graceful shutdown |
-| **Operations** | JSON or text logs, health and stats endpoints on a separate loopback listener |
+| **Operations** | Reload on `SIGHUP` without closing connections, JSON or text logs, health and stats endpoints on a separate loopback listener |
 
-**Not in 0.1.0:** HTTP/2, WebSocket, compression, load balancing,
-and configuration reload. Options for them are rejected with a clear error, never
+**Not in 0.1.0:** HTTP/2, WebSocket, compression, and load balancing. Options for them are rejected with a clear error, never
 silently ignored. See the [roadmap](#roadmap).
 
 ## Performance
@@ -356,8 +355,8 @@ sudo install -Dm755 target/release/nero /usr/local/bin/nero
 ```
 
 A hardened [systemd unit](deploy/nero.service) and a
-[Dockerfile](deploy/Dockerfile) are included. There is no reload yet: run
-`nero check`, then restart.
+[Dockerfile](deploy/Dockerfile) are included. After editing the
+configuration, run `nero check` and then `systemctl reload nero`.
 
 ## Roadmap
 

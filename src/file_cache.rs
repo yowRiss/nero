@@ -143,6 +143,8 @@ impl CachedFile {
 
 #[derive(Default)]
 struct Cache {
+    /// The configuration the entries were made with.
+    generation: u64,
     /// Indexed by server block, then by the raw request path.
     servers: Vec<HashMap<Box<[u8]>, Arc<CachedFile>>>,
     entries: usize,
@@ -166,7 +168,10 @@ impl Cache {
         let max_entries = (MAX_ENTRIES / workers).max(16);
         let max_bytes = (MAX_INLINE_BYTES / workers).max(INLINE_LIMIT as usize);
         if self.entries >= max_entries || self.inline_bytes + file.inline_len() > max_bytes {
-            *self = Cache::default();
+            *self = Cache {
+                generation: self.generation,
+                ..Cache::default()
+            };
         }
         if self.servers.len() <= server {
             self.servers.resize_with(server + 1, HashMap::new);
@@ -202,8 +207,16 @@ pub fn sweep() {
 }
 
 /// Return the cached file for a request path if it is still current.
-pub async fn lookup(server: usize, raw_path: &[u8], now: Instant) -> Option<Arc<CachedFile>> {
-    let file = CACHE.with_borrow(|cache| cache.servers.get(server)?.get(raw_path).cloned())?;
+pub async fn lookup(
+    generation: u64,
+    server: usize,
+    raw_path: &[u8],
+    now: Instant,
+) -> Option<Arc<CachedFile>> {
+    let file = CACHE.with_borrow(|cache| {
+        let servers = (cache.generation == generation).then_some(&cache.servers)?;
+        servers.get(server)?.get(raw_path).cloned()
+    })?;
     let age = file.age(now);
     if !file.is_due(&file.validated, age, VALIDATE_INTERVAL) {
         return Some(file);
@@ -212,7 +225,11 @@ pub async fn lookup(server: usize, raw_path: &[u8], now: Instant) -> Option<Arc<
         && (!file.is_due(&file.resolved, age, RESOLVE_TTL)
             || still_resolves(raw_path, &file).await);
     if !current {
-        CACHE.with_borrow_mut(|cache| cache.remove(server, raw_path));
+        CACHE.with_borrow_mut(|cache| {
+            if cache.generation == generation {
+                cache.remove(server, raw_path);
+            }
+        });
         return None;
     }
     Some(file)
@@ -236,6 +253,7 @@ async fn still_resolves(raw_path: &[u8], file: &CachedFile) -> bool {
 /// needs the general static handler (errors, redirects, fallbacks).
 pub async fn load(
     config: &Config,
+    generation: u64,
     server_index: usize,
     raw_path: &[u8],
     path: &str,
@@ -287,7 +305,17 @@ pub async fn load(
     });
     if is_settled(&metadata) {
         let workers = config.runtime.worker_threads.resolve().max(1);
-        CACHE.with_borrow_mut(|cache| cache.insert(server_index, raw_path, file.clone(), workers));
+        CACHE.with_borrow_mut(|cache| {
+            if cache.generation < generation {
+                *cache = Cache {
+                    generation,
+                    ..Cache::default()
+                };
+            }
+            if cache.generation == generation {
+                cache.insert(server_index, raw_path, file.clone(), workers);
+            }
+        });
     }
     Some(file)
 }

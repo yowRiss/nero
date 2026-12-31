@@ -250,7 +250,7 @@ Options:
 - `nero check -c nero.toml` — loads the file, validates all options, checks that route roots exist and are readable, validates TLS certificates and keys, and exits 0 (`configuration OK: <path>` on stdout) or 1 (errors on stderr). Warnings go to stderr and do not change the exit code.
 - `nero run -c nero.toml` — validates again, binds all listeners and the admin listener, then runs until `SIGTERM` or `SIGINT`. Startup failures print to stderr and exit 1. Logs go to stdout.
 - `nero version` — prints `nero 0.1.0`. `nero --version` prints `nero 0.1.0` as well.
-- There is no `reload`; sending `SIGHUP` is not handled in 0.1.0 (the default action terminates the process). Change the configuration and restart the service instead. `systemctl reload nero` is therefore not available.
+- To apply a changed configuration, run `nero check` and then `sudo systemctl reload nero`. An invalid file is rejected and the running configuration stays in use.
 
 ## Run under systemd
 
@@ -266,7 +266,7 @@ NoNewPrivileges=true
 ProtectSystem=strict
 ```
 
-Then `sudo systemctl daemon-reload && sudo systemctl enable --now nero`. NERO logs to stdout, so access and error logs go to the journal. Do not configure `ExecReload`.
+Then `sudo systemctl daemon-reload && sudo systemctl enable --now nero`. NERO logs to stdout, so access and error logs go to the journal.
 
 ## Troubleshooting
 
@@ -329,4 +329,4 @@ Access logs are on by default (`logging.access_log = true`) and are not filtered
 
 ### Configuration changes do not apply
 
-0.1.0 has no reload. `nero check` validates a file, but a running server only reads it at startup. Restart the process after editing the configuration. `SIGHUP` is not handled.
+`nero check` validates a file, but a running server only reads it at startup and on `SIGHUP`. Reload it with `kill -HUP <pid>` or `systemctl reload nero`, and look for `config.reloaded` or `config.reload_failed` in the log.

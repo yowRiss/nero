@@ -12,8 +12,9 @@ Group=nero
 WorkingDirectory=/etc/nero
 ExecStart=/usr/local/bin/nero run -c /etc/nero/nero.toml
 
-# NERO has no configuration reload in 0.1.0 (SIGHUP is not handled). Never set
-# ExecReload; edit the configuration, run `nero check`, and restart the unit.
+# An invalid configuration is rejected and the running one stays in use; the
+# reason is in the journal.
+ExecReload=/bin/kill -HUP $MAINPID
 Restart=on-failure
 RestartSec=2
 

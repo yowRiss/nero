@@ -8,7 +8,7 @@ use clap::{Parser, Subcommand};
 use crate::config::load_config;
 use crate::logger::{FieldValue, Logger};
 use crate::model::{LogLevel, VERSION};
-use crate::server;
+use crate::server::{self, RunningServer};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -110,7 +110,21 @@ fn run_server_command(path: &Path) -> ExitCode {
     };
 
     let result = runtime.block_on(async move {
-        let running = match server::start(config, logger.clone()).await {
+        // Installed first, so that an early SIGHUP does not end the process.
+        let mut signals = match Signals::new() {
+            Ok(signals) => signals,
+            Err(e) => {
+                logger.log(
+                    LogLevel::Error,
+                    "signal.error",
+                    vec![("error", FieldValue::from(e.to_string()))],
+                );
+                logger.shutdown();
+                eprintln!("error: could not install signal handlers: {e}");
+                return false;
+            }
+        };
+        let mut running = match server::start(config, logger.clone()).await {
             Ok(running) => running,
             Err(e) => {
                 logger.log(
@@ -142,17 +156,11 @@ fn run_server_command(path: &Path) -> ExitCode {
             ],
         );
 
-        // Wait for SIGTERM or SIGINT, then drain gracefully.
-        let wait = wait_for_shutdown_signal().await;
-        if let Err(e) = wait {
-            logger.log(
-                LogLevel::Error,
-                "signal.error",
-                vec![("error", FieldValue::from(e.to_string()))],
-            );
-        } else {
-            logger.log(LogLevel::Info, "server.shutdown_requested", vec![]);
+        // SIGHUP reloads; SIGTERM or SIGINT drains gracefully.
+        while signals.next().await == Request::Reload {
+            reload(&mut running, path, &logger).await;
         }
+        logger.log(LogLevel::Info, "server.shutdown_requested", vec![]);
         running.shutdown().await;
         true
     });
@@ -164,20 +172,81 @@ fn run_server_command(path: &Path) -> ExitCode {
     }
 }
 
-async fn wait_for_shutdown_signal() -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        use tokio::signal::unix::{signal, SignalKind};
-        let mut sigterm = signal(SignalKind::terminate())?;
-        let mut sigint = signal(SignalKind::interrupt())?;
-        tokio::select! {
-            _ = sigterm.recv() => {}
-            _ = sigint.recv() => {}
+/// Load the configuration file again and switch to it. Any error leaves the
+/// running configuration in place (CFG-06).
+async fn reload(running: &mut RunningServer, path: &Path, logger: &Logger) {
+    let file = path.to_path_buf();
+    // Checking document roots and certificates can wait for the disk.
+    let loaded = tokio::task::spawn_blocking(move || load_config(&file)).await;
+    let result = match loaded {
+        Ok(Ok((config, warnings))) => {
+            for warning in &warnings {
+                eprintln!("warning: {warning}");
+                let fields = vec![("message", FieldValue::from(warning.as_str()))];
+                logger.log(LogLevel::Warn, "config.warning", fields);
+            }
+            running.reload(config).map_err(|err| err.to_string())
         }
-        Ok(())
+        Ok(Err(err)) => Err(err.to_string()),
+        Err(err) => Err(err.to_string()),
+    };
+    let config = FieldValue::from(path.display().to_string());
+    match result {
+        Ok(()) => logger.log(LogLevel::Info, "config.reloaded", vec![("config", config)]),
+        Err(err) => {
+            eprintln!("{err}\nreload rejected; the running configuration stays in use");
+            let fields = vec![("config", config), ("error", FieldValue::from(err))];
+            logger.log(LogLevel::Error, "config.reload_failed", fields);
+        }
     }
-    #[cfg(not(unix))]
-    {
-        tokio::signal::ctrl_c().await
+}
+
+/// What a signal asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Request {
+    Shutdown,
+    Reload,
+}
+
+#[cfg(unix)]
+struct Signals {
+    terminate: tokio::signal::unix::Signal,
+    interrupt: tokio::signal::unix::Signal,
+    hangup: tokio::signal::unix::Signal,
+}
+
+#[cfg(unix)]
+impl Signals {
+    fn new() -> std::io::Result<Self> {
+        use tokio::signal::unix::{signal, SignalKind};
+        Ok(Signals {
+            terminate: signal(SignalKind::terminate())?,
+            interrupt: signal(SignalKind::interrupt())?,
+            hangup: signal(SignalKind::hangup())?,
+        })
+    }
+
+    async fn next(&mut self) -> Request {
+        tokio::select! {
+            biased;
+            _ = self.terminate.recv() => Request::Shutdown,
+            _ = self.interrupt.recv() => Request::Shutdown,
+            _ = self.hangup.recv() => Request::Reload,
+        }
+    }
+}
+
+#[cfg(not(unix))]
+struct Signals;
+
+#[cfg(not(unix))]
+impl Signals {
+    fn new() -> std::io::Result<Self> {
+        Ok(Signals)
+    }
+
+    async fn next(&mut self) -> Request {
+        let _ = tokio::signal::ctrl_c().await;
+        Request::Shutdown
     }
 }

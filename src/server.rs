@@ -6,7 +6,8 @@ use std::convert::Infallible;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -21,7 +22,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use ipnet::IpNet;
 use tokio::net::TcpListener;
-use tokio::sync::{watch, OwnedSemaphorePermit, Semaphore};
+use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::http_util::{
@@ -56,16 +57,29 @@ impl std::error::Error for StartError {}
 /// prefer calling [`RunningServer::shutdown`] for graceful shutdown.
 pub struct RunningServer {
     data_tasks: JoinSet<()>,
-    admin_task: Option<JoinHandle<()>>,
-    shutdown_tx: watch::Sender<bool>,
-    admin_stop_tx: Option<watch::Sender<bool>>,
+    listeners: Vec<DataListener>,
     data_addrs: Vec<SocketAddr>,
-    admin_addr: Option<SocketAddr>,
+    admin: Option<AdminListener>,
+    shutdown_tx: watch::Sender<bool>,
     metrics: Arc<Metrics>,
     logger: Arc<Logger>,
-    shutdown_timeout: Duration,
-    /// Keeps the worker runtimes alive until every connection has ended.
-    _workers: Arc<WorkerPool>,
+    /// Also keeps the worker runtimes alive until every connection has ended.
+    live: Arc<Live>,
+}
+
+struct DataListener {
+    /// As configured, so port 0 stays 0.
+    address: SocketAddr,
+    local_addr: SocketAddr,
+    /// Ends this listener and lets its connections finish.
+    stop: watch::Sender<bool>,
+}
+
+struct AdminListener {
+    address: SocketAddr,
+    local_addr: SocketAddr,
+    stop: watch::Sender<bool>,
+    task: JoinHandle<()>,
 }
 
 impl RunningServer {
@@ -76,7 +90,7 @@ impl RunningServer {
 
     /// Actual address bound for the admin listener, if enabled.
     pub fn admin_addr(&self) -> Option<SocketAddr> {
-        self.admin_addr
+        self.admin.as_ref().map(|admin| admin.local_addr)
     }
 
     pub fn metrics(&self) -> Arc<Metrics> {
@@ -87,11 +101,122 @@ impl RunningServer {
         self.logger.clone()
     }
 
+    /// Switch to `config` without closing connections (CFG-06). Requests that
+    /// are being served finish with the old configuration and the next request
+    /// of every connection uses the new one. On an error nothing has changed.
+    pub fn reload(&mut self, config: Arc<Config>) -> Result<(), StartError> {
+        let old = self.live.latest();
+        let config = keep_rate_limiters(config, &old.config);
+        let next = Shared::build(
+            config,
+            old.generation + 1,
+            self.metrics.clone(),
+            self.logger.clone(),
+        )?;
+        let config = next.config.clone();
+        let is_new = |address: &SocketAddr| {
+            let known = |listener: &DataListener| listener.address == *address;
+            !self.listeners.iter().any(known)
+        };
+        let mut added = Vec::new();
+        for (address, _) in group_listeners(&config) {
+            if is_new(&address) {
+                added.push((address, bind("data", address)?));
+            }
+        }
+        let admin_address = config.admin.enabled.then_some(config.admin.listen);
+        let admin_changed = admin_address != self.admin.as_ref().map(|admin| admin.address);
+        let new_admin = match admin_address {
+            Some(address) if admin_changed => Some((address, bind("admin", address)?)),
+            _ => None,
+        };
+
+        // Nothing below can fail.
+        self.logger.configure(&config.logging);
+        self.live.replace(next);
+        let (kept, removed) = std::mem::take(&mut self.listeners)
+            .into_iter()
+            .partition(|listener| old_address_is_used(&config, listener.address));
+        self.listeners = kept;
+        for listener in removed {
+            self.log_address("listener.stopping", listener.local_addr);
+            let _ = listener.stop.send(true);
+        }
+        for (address, listener) in added {
+            self.spawn_data_listener(address, listener);
+        }
+        self.data_addrs = self.listeners.iter().map(|l| l.local_addr).collect();
+        if admin_changed {
+            if let Some(admin) = self.admin.take() {
+                self.log_address("listener.stopping", admin.local_addr);
+                let _ = admin.stop.send(true);
+            }
+            if let Some((address, listener)) = new_admin {
+                self.spawn_admin_listener(address, listener);
+            }
+        }
+        // Forget listeners that ended after an earlier reload.
+        while self.data_tasks.try_join_next().is_some() {}
+
+        if config.runtime.worker_threads != old.config.runtime.worker_threads {
+            self.logger.log(
+                LogLevel::Warn,
+                "config.restart_required",
+                vec![("option", FieldValue::from("runtime.worker_threads"))],
+            );
+        }
+        Ok(())
+    }
+
+    fn log_address(&self, event: &str, address: SocketAddr) {
+        let fields = vec![("address", FieldValue::from(address.to_string()))];
+        self.logger.log(LogLevel::Info, event, fields);
+    }
+
+    fn spawn_data_listener(&mut self, address: SocketAddr, bound: Bound) {
+        let (stop, stopped) = watch::channel(false);
+        let live = self.live.clone();
+        let tls = live.latest().listeners[&address].tls.is_some();
+        self.data_tasks
+            .spawn(data_accept_loop(bound.listener, address, live, stopped));
+        self.listeners.push(DataListener {
+            address,
+            local_addr: bound.local_addr,
+            stop,
+        });
+        self.logger.log(
+            LogLevel::Info,
+            "listener.started",
+            vec![
+                ("address", FieldValue::from(bound.local_addr.to_string())),
+                ("tls", FieldValue::from(tls)),
+            ],
+        );
+    }
+
+    fn spawn_admin_listener(&mut self, address: SocketAddr, bound: Bound) {
+        let (stop, stopped) = watch::channel(false);
+        let shutdown = self.shutdown_tx.subscribe();
+        let live = self.live.clone();
+        let task = tokio::spawn(admin_accept_loop(bound.listener, live, shutdown, stopped));
+        self.admin = Some(AdminListener {
+            address,
+            local_addr: bound.local_addr,
+            stop,
+            task,
+        });
+        self.log_address("admin.started", bound.local_addr);
+    }
+
     /// Stop accepting connections, finish in-flight requests within the
     /// configured shutdown timeout, then stop the admin listener.
     pub async fn shutdown(mut self) {
         let _ = self.shutdown_tx.send(true);
-        let wait = self.shutdown_timeout + Duration::from_secs(1);
+        for listener in &self.listeners {
+            let _ = listener.stop.send(true);
+        }
+        let shutdown_timeout = self.live.latest().config.runtime.shutdown_timeout;
+        let wait = shutdown_timeout + Duration::from_secs(1);
         let drained = tokio::time::timeout(wait, async {
             while self.data_tasks.join_next().await.is_some() {}
         })
@@ -103,16 +228,14 @@ impl RunningServer {
         }
         // Stop the admin listener after data connections have drained so the
         // health endpoint reports "shutting_down" (503) during the drain.
-        if let Some(tx) = self.admin_stop_tx.take() {
-            let _ = tx.send(true);
-        }
-        if let Some(mut task) = self.admin_task.take() {
-            if tokio::time::timeout(Duration::from_secs(2), &mut task)
+        if let Some(mut admin) = self.admin.take() {
+            let _ = admin.stop.send(true);
+            if tokio::time::timeout(Duration::from_secs(2), &mut admin.task)
                 .await
                 .is_err()
             {
-                task.abort();
-                let _ = task.await;
+                admin.task.abort();
+                let _ = admin.task.await;
             }
         }
         self.logger.log(LogLevel::Info, "server.stopped", vec![]);
@@ -120,21 +243,185 @@ impl RunningServer {
     }
 }
 
-/// Shared state for all listeners of one server process.
+fn old_address_is_used(config: &Config, address: SocketAddr) -> bool {
+    let mut servers = config.servers.iter();
+    servers.any(|server| server.listen.contains(&address))
+}
+
+/// Routes that keep their rate limit also keep their clients' buckets, so a
+/// reload does not hand out new bursts.
+fn keep_rate_limiters(mut config: Arc<Config>, old: &Config) -> Arc<Config> {
+    for server in &mut Arc::make_mut(&mut config).servers {
+        let same = |other: &&Arc<ServerConfig>| {
+            other.listen == server.listen && other.server_names == server.server_names
+        };
+        let Some(old_server) = old.servers.iter().find(same) else {
+            continue;
+        };
+        for route in &mut Arc::make_mut(server).routes {
+            let kept = old_server.routes.iter().find_map(|old_route| {
+                let (new, old) = (route.rate_limit.as_ref()?, old_route.rate_limit.as_ref()?);
+                let same = old_route.path_prefix == route.path_prefix && old.limit() == new.limit();
+                same.then(|| old.clone())
+            });
+            if kept.is_some() {
+                Arc::make_mut(route).rate_limit = kept;
+            }
+        }
+    }
+    config
+}
+
+/// One configuration and everything built from it. Immutable: a reload makes a
+/// new one.
 pub(crate) struct Shared {
     pub(crate) config: Arc<Config>,
     pub(crate) metrics: Arc<Metrics>,
     pub(crate) logger: Arc<Logger>,
     pub(crate) proxy: Arc<ProxySet>,
-    semaphore: Arc<Semaphore>,
-    shutdown: watch::Receiver<bool>,
-    workers: Arc<WorkerPool>,
+    /// Increases with every reload.
+    pub(crate) generation: u64,
+    listeners: HashMap<SocketAddr, Arc<ListenerInfo>>,
+    superseded: AtomicBool,
 }
 
-/// One bound listen address and the server blocks served on it.
+impl Shared {
+    fn build(
+        config: Arc<Config>,
+        generation: u64,
+        metrics: Arc<Metrics>,
+        logger: Arc<Logger>,
+    ) -> Result<Arc<Self>, StartError> {
+        let mut listeners = HashMap::new();
+        for (address, servers) in group_listeners(&config) {
+            let tls = if config.servers[servers[0]].tls.is_some() {
+                let built = build_listener_tls(&config, &servers).map_err(|e| {
+                    StartError(format!(
+                        "cannot configure TLS on listener {address}: {} (fix: {})",
+                        e.problem, e.fix
+                    ))
+                })?;
+                Some(Arc::new(built))
+            } else {
+                None
+            };
+            listeners.insert(address, Arc::new(ListenerInfo { servers, tls }));
+        }
+        Ok(Arc::new(Shared {
+            proxy: Arc::new(ProxySet::new(&config)),
+            config,
+            metrics,
+            logger,
+            generation,
+            listeners,
+            superseded: AtomicBool::new(false),
+        }))
+    }
+
+    /// True once a newer configuration is in use.
+    pub(crate) fn is_superseded(&self) -> bool {
+        self.superseded.load(Ordering::Relaxed)
+    }
+}
+
+/// The parts of a server process that outlive a configuration.
+struct Live {
+    latest: Mutex<Arc<Shared>>,
+    workers: WorkerPool,
+    /// Open client connections, bounded by `limits.max_connections`.
+    connections: AtomicUsize,
+}
+
+impl Live {
+    fn latest(&self) -> Arc<Shared> {
+        let latest = self.latest.lock();
+        latest.unwrap_or_else(|err| err.into_inner()).clone()
+    }
+
+    fn replace(&self, next: Arc<Shared>) {
+        let mut latest = self.latest.lock().unwrap_or_else(|err| err.into_inner());
+        let old = std::mem::replace(&mut *latest, next);
+        // Whoever sees this flag must find the new configuration.
+        old.superseded.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Permission to have one more client connection open.
+struct ConnectionPermit(Arc<Live>);
+
+impl ConnectionPermit {
+    fn acquire(live: &Arc<Live>, max: usize) -> Option<Self> {
+        // Dropping the permit undoes the increment when the limit is reached.
+        let open = live.connections.fetch_add(1, Ordering::Relaxed);
+        let permit = ConnectionPermit(live.clone());
+        (open < max).then_some(permit)
+    }
+}
+
+impl Drop for ConnectionPermit {
+    fn drop(&mut self) {
+        self.0.connections.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// The server blocks served on one listen address.
 pub(crate) struct ListenerInfo {
     pub(crate) servers: Vec<usize>,
     tls: Option<Arc<ListenerTlsConfig>>,
+}
+
+/// The facts about a client connection that no configuration changes.
+struct Client {
+    live: Arc<Live>,
+    /// The listen address as configured.
+    address: SocketAddr,
+    peer_ip: IpAddr,
+    scheme: Scheme,
+    sni: Option<String>,
+}
+
+/// The configuration a connection currently uses.
+#[derive(Clone)]
+pub(crate) struct Binding {
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) listener: Arc<ListenerInfo>,
+    /// The server block selected by SNI, which `Host` must agree with.
+    pub(crate) tls_server: Option<usize>,
+    /// The newest configuration cannot serve this connection, so it closes
+    /// after one more request.
+    pub(crate) last: bool,
+}
+
+impl Client {
+    /// The newest configuration, unless this connection does not fit it: the
+    /// address is gone, it switched between HTTP and HTTPS, or the host name of
+    /// the TLS handshake is no longer served.
+    fn newest_binding(&self) -> Option<Binding> {
+        let shared = self.live.latest();
+        let listener = shared.listeners.get(&self.address)?.clone();
+        let tls_server = match (self.scheme, &listener.tls) {
+            (Scheme::Http, None) => None,
+            (Scheme::Https, Some(tls)) => match &self.sni {
+                Some(name) => Some(tls.select_server(Some(name))?),
+                // Without SNI, selection stays Host-based.
+                None => None,
+            },
+            _ => return None,
+        };
+        Some(Binding {
+            shared,
+            listener,
+            tls_server,
+            last: false,
+        })
+    }
+
+    fn rebind(&self, current: &Binding) -> Binding {
+        self.newest_binding().unwrap_or_else(|| Binding {
+            last: true,
+            ..current.clone()
+        })
+    }
 }
 
 /// Per-connection context shared by every request on that connection.
@@ -145,9 +432,31 @@ struct ConnCtx {
     peer_ip: IpAddr,
     scheme: Scheme,
     tls_selected_server: Option<usize>,
+    last: bool,
 }
 
 impl ConnCtx {
+    fn new(client: &Client, binding: Binding, io_state: Arc<IoState>) -> Arc<Self> {
+        Arc::new(ConnCtx {
+            shared: binding.shared,
+            listener: binding.listener,
+            io_state,
+            peer_ip: client.peer_ip,
+            scheme: client.scheme,
+            tls_selected_server: binding.tls_server,
+            last: binding.last,
+        })
+    }
+
+    fn binding(&self) -> Binding {
+        Binding {
+            shared: self.shared.clone(),
+            listener: self.listener.clone(),
+            tls_server: self.tls_selected_server,
+            last: self.last,
+        }
+    }
+
     fn default_server(&self) -> usize {
         self.listener.servers[0]
     }
@@ -176,136 +485,70 @@ struct AccessSeed {
 /// Start NERO: bind all listeners, build TLS contexts, and spawn accept loops.
 pub async fn start(config: Arc<Config>, logger: Arc<Logger>) -> Result<RunningServer, StartError> {
     let metrics = Metrics::new();
-    let proxy = Arc::new(ProxySet::new(&config));
-    let semaphore = Arc::new(Semaphore::new(config.limits.max_connections.max(1)));
-    let workers = WorkerPool::start(config.runtime.worker_threads.resolve())
-        .map(Arc::new)
+    let worker_threads = config.runtime.worker_threads.resolve();
+    let workers = WorkerPool::start(worker_threads)
         .map_err(|e| StartError(format!("cannot start worker threads: {e}")))?;
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let (admin_stop_tx, admin_stop_rx) = watch::channel(false);
-    let shared = Arc::new(Shared {
-        config: config.clone(),
-        metrics: metrics.clone(),
-        logger: logger.clone(),
-        proxy,
-        semaphore,
-        shutdown: shutdown_rx,
-        workers: workers.clone(),
-    });
+    let shared = Shared::build(config.clone(), 0, metrics.clone(), logger.clone())?;
 
-    let groups = group_listeners(&config);
-
-    // Bind every data listener before spawning anything so a partial failure
-    // leaves no background tasks behind.
-    let mut bound: Vec<(SocketAddr, TcpListener, Arc<ListenerInfo>, SocketAddr)> = Vec::new();
-    for (addr, servers) in groups {
-        let std_listener = bind_listener(addr)
-            .map_err(|e| StartError(format!("cannot bind data listener {addr}: {e}")))?;
-        let local_addr = std_listener
-            .local_addr()
-            .map_err(|e| StartError(format!("cannot read local address for {addr}: {e}")))?;
-        let tls = if config.servers[servers[0]].tls.is_some() {
-            let built = build_listener_tls(&config, &servers).map_err(|e| {
-                StartError(format!(
-                    "cannot configure TLS on listener {addr}: {} (fix: {})",
-                    e.problem, e.fix
-                ))
-            })?;
-            Some(Arc::new(built))
-        } else {
-            None
-        };
-        let info = Arc::new(ListenerInfo { servers, tls });
-        let listener = TcpListener::from_std(std_listener)
-            .map_err(|e| StartError(format!("cannot register listener {addr}: {e}")))?;
-        bound.push((addr, listener, info, local_addr));
+    // Bind every listener before spawning anything so a partial failure leaves
+    // no background tasks behind.
+    let mut bound = Vec::new();
+    for (address, _) in group_listeners(&config) {
+        bound.push((address, bind("data", address)?));
     }
+    let admin = match config.admin.enabled {
+        true => Some((config.admin.listen, bind("admin", config.admin.listen)?)),
+        false => None,
+    };
 
-    // Bind the admin listener (kept alive during data drain).
-    let mut admin: Option<(TcpListener, SocketAddr)> = None;
-    if config.admin.enabled {
-        let addr = config.admin.listen;
-        let std_listener = bind_listener(addr)
-            .map_err(|e| StartError(format!("cannot bind admin listener {addr}: {e}")))?;
-        let local_addr = std_listener
-            .local_addr()
-            .map_err(|e| StartError(format!("cannot read admin local address {addr}: {e}")))?;
-        let listener = TcpListener::from_std(std_listener)
-            .map_err(|e| StartError(format!("cannot register admin listener {addr}: {e}")))?;
-        admin = Some((listener, local_addr));
+    let mut server = RunningServer {
+        data_tasks: JoinSet::new(),
+        listeners: Vec::new(),
+        data_addrs: Vec::new(),
+        admin: None,
+        shutdown_tx: watch::Sender::new(false),
+        metrics,
+        logger,
+        live: Arc::new(Live {
+            latest: Mutex::new(shared),
+            workers,
+            connections: AtomicUsize::new(0),
+        }),
+    };
+    for (address, listener) in bound {
+        server.spawn_data_listener(address, listener);
     }
-
-    let mut data_tasks: JoinSet<()> = JoinSet::new();
-    let mut data_addrs = Vec::new();
-    for (cfg_addr, listener, info, local_addr) in bound {
-        let shared = shared.clone();
-        let is_tls = info.tls.is_some();
-        data_tasks.spawn(async move {
-            data_accept_loop(listener, info, shared, cfg_addr).await;
-        });
-        data_addrs.push(local_addr);
-        logger.log(
-            LogLevel::Info,
-            "listener.started",
-            vec![
-                ("address", FieldValue::from(local_addr.to_string())),
-                ("tls", FieldValue::from(is_tls)),
-            ],
-        );
+    server.data_addrs = server.listeners.iter().map(|l| l.local_addr).collect();
+    if let Some((address, listener)) = admin {
+        server.spawn_admin_listener(address, listener);
     }
-
-    let mut admin_task = None;
-    let mut admin_addr = None;
-    if let Some((listener, local_addr)) = admin {
-        admin_addr = Some(local_addr);
-        let admin_ctx = AdminCtx {
-            config: config.clone(),
-            metrics: metrics.clone(),
-            logger: logger.clone(),
-            shutdown: shared.shutdown.clone(),
-            io_timeouts: config.timeouts,
-        };
-        let admin_shutdown_timeout = config.runtime.shutdown_timeout;
-        let task = tokio::spawn(async move {
-            admin_accept_loop(listener, admin_ctx, admin_stop_rx, admin_shutdown_timeout).await;
-        });
-        admin_task = Some(task);
-        logger.log(
-            LogLevel::Info,
-            "admin.started",
-            vec![("address", FieldValue::from(local_addr.to_string()))],
-        );
-    }
-
-    logger.log(
+    server.logger.log(
         LogLevel::Info,
         "server.started",
         vec![
             ("version", FieldValue::from(VERSION)),
-            (
-                "worker_threads",
-                FieldValue::from(config.runtime.worker_threads.resolve()),
-            ),
-            ("listeners", FieldValue::from(data_addrs.len())),
+            ("worker_threads", FieldValue::from(worker_threads)),
+            ("listeners", FieldValue::from(server.data_addrs.len())),
         ],
     );
+    Ok(server)
+}
 
-    Ok(RunningServer {
-        data_tasks,
-        admin_task,
-        shutdown_tx,
-        admin_stop_tx: if admin_addr.is_some() {
-            Some(admin_stop_tx)
-        } else {
-            None
-        },
-        data_addrs,
-        admin_addr,
-        metrics,
-        logger,
-        shutdown_timeout: config.runtime.shutdown_timeout,
-        _workers: workers,
-    })
+struct Bound {
+    listener: TcpListener,
+    local_addr: SocketAddr,
+}
+
+fn bind(kind: &str, address: SocketAddr) -> Result<Bound, StartError> {
+    let bind = || {
+        let listener = TcpListener::from_std(bind_listener(address)?)?;
+        let local_addr = listener.local_addr()?;
+        Ok(Bound {
+            listener,
+            local_addr,
+        })
+    };
+    bind().map_err(|e: io::Error| StartError(format!("cannot bind {kind} listener {address}: {e}")))
 }
 
 /// Group server blocks by listen address, preserving config order.
@@ -351,12 +594,12 @@ fn bind_listener(addr: SocketAddr) -> io::Result<std::net::TcpListener> {
 
 async fn data_accept_loop(
     listener: TcpListener,
-    info: Arc<ListenerInfo>,
-    shared: Arc<Shared>,
-    _cfg_addr: SocketAddr,
+    address: SocketAddr,
+    live: Arc<Live>,
+    mut shutdown: watch::Receiver<bool>,
 ) {
     let mut conns: JoinSet<()> = JoinSet::new();
-    let mut shutdown = shared.shutdown.clone();
+    let logger = live.latest().logger.clone();
     loop {
         if *shutdown.borrow() {
             break;
@@ -369,32 +612,32 @@ async fn data_accept_loop(
                 }
             }
             Some(joined) = conns.join_next(), if !conns.is_empty() => {
-                log_join_result(joined, &shared.logger);
+                log_join_result(joined, &logger);
             }
             res = listener.accept() => {
                 match res {
                     Ok((stream, peer)) => {
                         let _ = stream.set_nodelay(true);
+                        let shared = live.latest();
                         let guard = ConnectionGuard::new(shared.metrics.clone());
-                        match shared.semaphore.clone().try_acquire_owned() {
-                            Ok(permit) => {
-                                let info = info.clone();
-                                let shared_conn = shared.clone();
-                                let shutdown_conn = shared.shutdown.clone();
+                        match ConnectionPermit::acquire(&live, shared.config.limits.max_connections.max(1)) {
+                            Some(permit) => {
+                                let live_conn = live.clone();
+                                let shutdown_conn = shutdown.clone();
                                 // Move the socket to its worker's runtime.
                                 let stream = match stream.into_std() {
                                     Ok(stream) => stream,
                                     Err(_) => continue,
                                 };
-                                let worker = shared.workers.next();
+                                let worker = live.workers.next();
                                 conns.spawn_on(async move {
                                     let Ok(stream) = tokio::net::TcpStream::from_std(stream) else {
                                         return;
                                     };
-                                    serve_accepted(stream, peer, info, shared_conn, shutdown_conn, guard, permit).await;
+                                    serve_accepted(stream, peer, address, live_conn, shutdown_conn, guard, permit).await;
                                 }, worker);
                             }
-                            Err(_) => {
+                            None => {
                                 // Connection limit reached: reply 503 and close.
                                 shared.metrics.record_failed_request();
                                 let logger = shared.logger.clone();
@@ -420,7 +663,7 @@ async fn data_accept_loop(
                         // Back off briefly when file descriptors run out (§8).
                         match e.raw_os_error() {
                             Some(24) | Some(23) => {
-                                shared.logger.log(
+                                logger.log(
                                     LogLevel::Error,
                                     "accept.fd_exhausted",
                                     vec![("error", FieldValue::from(e.to_string()))],
@@ -428,7 +671,7 @@ async fn data_accept_loop(
                                 tokio::time::sleep(Duration::from_millis(50)).await;
                             }
                             _ => {
-                                shared.logger.log(
+                                logger.log(
                                     LogLevel::Debug,
                                     "accept.error",
                                     vec![("error", FieldValue::from(e.to_string()))],
@@ -442,10 +685,11 @@ async fn data_accept_loop(
     }
 
     // Graceful drain of existing connections within the deadline.
-    let deadline = tokio::time::Instant::now() + shared.config.runtime.shutdown_timeout;
+    let shutdown_timeout = live.latest().config.runtime.shutdown_timeout;
+    let deadline = tokio::time::Instant::now() + shutdown_timeout;
     while !conns.is_empty() {
         match tokio::time::timeout_at(deadline, conns.join_next()).await {
-            Ok(Some(joined)) => log_join_result(joined, &shared.logger),
+            Ok(Some(joined)) => log_join_result(joined, &logger),
             Ok(None) => break,
             Err(_) => {
                 conns.abort_all();
@@ -454,7 +698,7 @@ async fn data_accept_loop(
         }
     }
     while let Some(joined) = conns.join_next().await {
-        log_join_result(joined, &shared.logger);
+        log_join_result(joined, &logger);
     }
 }
 
@@ -473,162 +717,166 @@ fn log_join_result(joined: Result<(), tokio::task::JoinError>, logger: &Logger) 
 async fn serve_accepted(
     stream: tokio::net::TcpStream,
     peer: SocketAddr,
-    info: Arc<ListenerInfo>,
-    shared: Arc<Shared>,
+    address: SocketAddr,
+    live: Arc<Live>,
     shutdown: watch::Receiver<bool>,
     guard: ConnectionGuard,
-    permit: OwnedSemaphorePermit,
+    permit: ConnectionPermit,
 ) {
     let _guard = guard;
     let _permit = permit;
+    let shared = live.latest();
+    // The address may have been removed since the connection was accepted.
+    let Some(listener) = shared.listeners.get(&address).cloned() else {
+        return;
+    };
+    let mut client = Client {
+        live,
+        address,
+        peer_ip: peer.ip(),
+        scheme: Scheme::Http,
+        sni: None,
+    };
+    let mut binding = Binding {
+        shared,
+        listener,
+        tls_server: None,
+        last: false,
+    };
+    let Some(tls_cfg) = binding.listener.tls.clone() else {
+        return serve_requests(stream, client, binding, shutdown).await;
+    };
+
+    let shared = binding.shared.clone();
+    let handshake = async {
+        let acceptor = tokio_rustls::LazyConfigAcceptor::new(
+            tokio_rustls::rustls::server::Acceptor::default(),
+            stream,
+        );
+        let start = acceptor.await.inspect_err(|e| {
+            shared.logger.log(
+                LogLevel::Debug,
+                "tls.client_hello_error",
+                vec![("error", FieldValue::from(e.to_string()))],
+            );
+        })?;
+        let sni = start
+            .client_hello()
+            .server_name()
+            .map(|s| s.to_ascii_lowercase());
+        let config_server = tls_cfg.select_server(sni.as_deref()).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "no certificate for the requested SNI name",
+            )
+        })?;
+        let Some(cfg) = tls_cfg.config_for(config_server) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing TLS configuration",
+            ));
+        };
+        let tls_stream = start.into_stream(cfg.clone()).await?;
+        Ok::<_, io::Error>((tls_stream, sni, config_server))
+    };
+    let handshake_timeout = shared.config.timeouts.tls_handshake;
+    match tokio::time::timeout(handshake_timeout, handshake).await {
+        Ok(Ok((tls_stream, sni, config_server))) => {
+            // If the client sent no SNI, selection stays Host-based.
+            binding.tls_server = sni.is_some().then_some(config_server);
+            client.scheme = Scheme::Https;
+            client.sni = sni;
+            serve_requests(tls_stream, client, binding, shutdown).await;
+        }
+        Ok(Err(e)) => {
+            shared.logger.log(
+                LogLevel::Debug,
+                "tls.handshake_failed",
+                vec![
+                    ("peer", FieldValue::from(client.peer_ip.to_string())),
+                    ("error", FieldValue::from(e.to_string())),
+                ],
+            );
+        }
+        Err(_) => {
+            shared.logger.log(
+                LogLevel::Debug,
+                "tls.handshake_timeout",
+                vec![("peer", FieldValue::from(client.peer_ip.to_string()))],
+            );
+        }
+    }
+}
+
+/// Serve a connection on the fast path for as long as it can, then on the
+/// general path.
+#[cfg(target_os = "linux")]
+async fn serve_requests<S>(
+    mut stream: S,
+    client: Client,
+    mut binding: Binding,
+    shutdown: watch::Receiver<bool>,
+) where
+    S: crate::fast::Transport + Send + 'static,
+{
+    use crate::fast::{serve, Exit, Rewind};
+    let (peer_ip, scheme) = (client.peer_ip, client.scheme);
+    let mut read = Bytes::new();
+    loop {
+        match serve(stream, read, peer_ip, scheme, &binding, shutdown.clone()).await {
+            Exit::Closed => return,
+            Exit::HandOff(stream, read) => {
+                let stream = Rewind::new(read, stream);
+                return serve_connection(stream, client, binding, shutdown).await;
+            }
+            Exit::Superseded(same_stream, unserved) => {
+                (stream, read) = (same_stream, unserved);
+                binding = client.rebind(&binding);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+async fn serve_requests<S>(
+    stream: S,
+    client: Client,
+    binding: Binding,
+    shutdown: watch::Receiver<bool>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    serve_connection(stream, client, binding, shutdown).await;
+}
+
+async fn serve_connection<S>(
+    stream: S,
+    client: Client,
+    binding: Binding,
+    shutdown: watch::Receiver<bool>,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    // Limits and timeouts of the connection itself stay as they are now, even
+    // if the configuration is reloaded.
+    let shared = binding.shared.clone();
+    let peer_ip = client.peer_ip;
     let io_state = IoState::new(
         &shared.config.timeouts,
         shared.config.limits.max_header_bytes,
     );
-    let peer_ip = peer.ip();
-    if let Some(tls_cfg) = info.tls.clone() {
-        let handshake_timeout = shared.config.timeouts.tls_handshake;
-        let handshake = async {
-            let acceptor = tokio_rustls::LazyConfigAcceptor::new(
-                tokio_rustls::rustls::server::Acceptor::default(),
-                stream,
-            );
-            let start = acceptor.await.inspect_err(|e| {
-                shared.logger.log(
-                    LogLevel::Debug,
-                    "tls.client_hello_error",
-                    vec![("error", FieldValue::from(e.to_string()))],
-                );
-            })?;
-            let sni = start
-                .client_hello()
-                .server_name()
-                .map(|s| s.to_ascii_lowercase());
-            let config_server = tls_cfg.select_server(sni.as_deref()).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "no certificate for the requested SNI name",
-                )
-            })?;
-            let Some(cfg) = tls_cfg.config_for(config_server) else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "missing TLS configuration",
-                ));
-            };
-            let tls_stream = start.into_stream(cfg.clone()).await?;
-            // If the client sent no SNI, selection stays Host-based.
-            let selected = if sni.is_some() {
-                Some(config_server)
-            } else {
-                None
-            };
-            Ok::<_, io::Error>((tls_stream, selected))
-        };
-        match tokio::time::timeout(handshake_timeout, handshake).await {
-            Ok(Ok((tls_stream, selected))) => {
-                #[cfg(target_os = "linux")]
-                let tls_stream = match crate::fast::serve(
-                    tls_stream,
-                    peer_ip,
-                    Scheme::Https,
-                    selected,
-                    &info,
-                    &shared,
-                    shutdown.clone(),
-                )
-                .await
-                {
-                    crate::fast::Exit::Closed => return,
-                    crate::fast::Exit::HandOff(stream, read) => {
-                        crate::fast::Rewind::new(read, stream)
-                    }
-                };
-                serve_connection(
-                    tls_stream,
-                    peer_ip,
-                    info,
-                    shared,
-                    shutdown,
-                    io_state,
-                    Scheme::Https,
-                    selected,
-                )
-                .await;
-            }
-            Ok(Err(e)) => {
-                shared.logger.log(
-                    LogLevel::Debug,
-                    "tls.handshake_failed",
-                    vec![
-                        ("peer", FieldValue::from(peer_ip.to_string())),
-                        ("error", FieldValue::from(e.to_string())),
-                    ],
-                );
-            }
-            Err(_) => {
-                shared.logger.log(
-                    LogLevel::Debug,
-                    "tls.handshake_timeout",
-                    vec![("peer", FieldValue::from(peer_ip.to_string()))],
-                );
-            }
-        }
-    } else {
-        #[cfg(target_os = "linux")]
-        let stream = match crate::fast::serve(
-            stream,
-            peer_ip,
-            Scheme::Http,
-            None,
-            &info,
-            &shared,
-            shutdown.clone(),
-        )
-        .await
-        {
-            crate::fast::Exit::Closed => return,
-            crate::fast::Exit::HandOff(stream, read) => crate::fast::Rewind::new(read, stream),
-        };
-        serve_connection(
-            stream,
-            peer_ip,
-            info,
-            shared,
-            shutdown,
-            io_state,
-            Scheme::Http,
-            None,
-        )
-        .await;
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn serve_connection<S>(
-    stream: S,
-    peer_ip: IpAddr,
-    info: Arc<ListenerInfo>,
-    shared: Arc<Shared>,
-    shutdown: watch::Receiver<bool>,
-    io_state: Arc<IoState>,
-    scheme: Scheme,
-    tls_selected_server: Option<usize>,
-) where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
-{
     let io = TokioIo::new(TimeoutIo::new(stream, io_state.clone()));
-    let ctx = Arc::new(ConnCtx {
-        shared: shared.clone(),
-        listener: info,
-        io_state: io_state.clone(),
-        peer_ip,
-        scheme,
-        tls_selected_server,
-    });
-    let service_ctx = ctx.clone();
+    let latest_ctx = Mutex::new(ConnCtx::new(&client, binding, io_state.clone()));
+    let service_ctx = move || {
+        let mut ctx = latest_ctx.lock().unwrap_or_else(|err| err.into_inner());
+        if ctx.shared.is_superseded() && !ctx.last {
+            let binding = client.rebind(&ctx.binding());
+            *ctx = ConnCtx::new(&client, binding, ctx.io_state.clone());
+        }
+        ctx.clone()
+    };
     let service = service_fn(move |req: Request<Incoming>| {
-        let ctx = service_ctx.clone();
+        let ctx = service_ctx();
         async move { Ok::<_, Infallible>(handle_data_request(req, ctx).await) }
     });
 
@@ -886,7 +1134,7 @@ async fn handle_data_request(req: Request<Incoming>, ctx: Arc<ConnCtx>) -> Respo
         strip_body_for_head(&mut resp);
     }
 
-    if ambiguous_framing {
+    if ambiguous_framing || ctx.last {
         // Never reuse a connection whose message boundaries are in doubt.
         resp.headers_mut()
             .insert(CONNECTION, HeaderValue::from_static("close"));
@@ -1210,16 +1458,16 @@ struct AdminCtx {
     metrics: Arc<Metrics>,
     logger: Arc<Logger>,
     shutdown: watch::Receiver<bool>,
-    io_timeouts: crate::model::Timeouts,
 }
 
 async fn admin_accept_loop(
     listener: TcpListener,
-    ctx: AdminCtx,
+    live: Arc<Live>,
+    shutdown: watch::Receiver<bool>,
     mut stop: watch::Receiver<bool>,
-    shutdown_timeout: Duration,
 ) {
     let mut conns: JoinSet<()> = JoinSet::new();
+    let logger = live.latest().logger.clone();
     loop {
         if *stop.borrow() {
             break;
@@ -1232,20 +1480,21 @@ async fn admin_accept_loop(
                 }
             }
             Some(joined) = conns.join_next(), if !conns.is_empty() => {
-                log_join_result(joined, &ctx.logger);
+                log_join_result(joined, &logger);
             }
             res = listener.accept() => {
                 match res {
                     Ok((stream, _peer)) => {
                         let _ = stream.set_nodelay(true);
-                        let io_state = IoState::new(&ctx.io_timeouts, ctx.config.limits.max_header_bytes);
+                        let shared = live.latest();
+                        let config = shared.config.clone();
+                        let io_state = IoState::new(&config.timeouts, config.limits.max_header_bytes);
                         let admin_ctx = AdminConnCtx {
                             admin: AdminCtx {
-                                config: ctx.config.clone(),
-                                metrics: ctx.metrics.clone(),
-                                logger: ctx.logger.clone(),
-                                shutdown: ctx.shutdown.clone(),
-                                io_timeouts: ctx.io_timeouts,
+                                config,
+                                metrics: shared.metrics.clone(),
+                                logger: logger.clone(),
+                                shutdown: shutdown.clone(),
                             },
                             io_state,
                         };
@@ -1254,7 +1503,7 @@ async fn admin_accept_loop(
                         });
                     }
                     Err(e) => {
-                        ctx.logger.log(
+                        logger.log(
                             LogLevel::Debug,
                             "admin.accept.error",
                             vec![("error", FieldValue::from(e.to_string()))],
@@ -1264,10 +1513,11 @@ async fn admin_accept_loop(
             }
         }
     }
+    let shutdown_timeout = live.latest().config.runtime.shutdown_timeout;
     let deadline = tokio::time::Instant::now() + shutdown_timeout.min(Duration::from_secs(2));
     while !conns.is_empty() {
         match tokio::time::timeout_at(deadline, conns.join_next()).await {
-            Ok(Some(joined)) => log_join_result(joined, &ctx.logger),
+            Ok(Some(joined)) => log_join_result(joined, &logger),
             Ok(None) => break,
             Err(_) => {
                 conns.abort_all();
@@ -1276,7 +1526,7 @@ async fn admin_accept_loop(
         }
     }
     while let Some(joined) = conns.join_next().await {
-        log_join_result(joined, &ctx.logger);
+        log_join_result(joined, &logger);
     }
 }
 

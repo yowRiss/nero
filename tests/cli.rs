@@ -247,7 +247,7 @@ fn wait_with_timeout(
 }
 
 #[test]
-fn run_serves_requests_and_exits_gracefully_on_sigterm() {
+fn run_serves_requests_reloads_on_sighup_and_exits_on_sigterm() {
     let dir = tempfile::tempdir().unwrap();
     // Port 0 lets the OS pick both ports, avoiding cross-process port races;
     // the addresses are read back from the structured startup logs.
@@ -334,6 +334,32 @@ fn run_serves_requests_and_exits_gracefully_on_sigterm() {
         health.contains("\"status\":\"running\""),
         "health: {health}"
     );
+
+    // SIGHUP with an invalid file changes nothing; a valid file is used.
+    let valid = std::fs::read_to_string(&cfg).unwrap();
+    let hang_up = |event: &str| {
+        let status = Command::new("kill")
+            .args(["-HUP", &child.id().to_string()])
+            .status()
+            .expect("kill command");
+        assert!(status.success());
+        let event = format!("\"event\":\"{event}\"");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !lines.lock().unwrap().iter().any(|l| l.contains(&event)) {
+            assert!(Instant::now() < deadline, "no {event} in the log");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    std::fs::write(&cfg, format!("{valid}\nbogus_key = 1\n")).unwrap();
+    hang_up("config.reload_failed");
+    let response = http_get(addr, "/").unwrap();
+    assert!(response.contains("cli-test-body"), "response: {response}");
+    let headers = "[servers.headers]\nset = { \"X-Reloaded\" = \"1\" }\n[[servers.routes]]";
+    std::fs::write(&cfg, valid.replacen("[[servers.routes]]", headers, 1)).unwrap();
+    hang_up("config.reloaded");
+    let response = http_get(addr, "/").unwrap();
+    assert!(response.contains("cli-test-body"), "response: {response}");
+    assert!(response.to_lowercase().contains("x-reloaded: 1"));
 
     // Send SIGTERM.
     let status = Command::new("kill")

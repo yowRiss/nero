@@ -32,7 +32,7 @@ use crate::http_util::{
 };
 use crate::logger::{AccessRecord, FieldValue};
 use crate::model::{LogLevel, RouteAction, RouteConfig, Scheme, UnknownHost};
-use crate::server::{parse_host_header, resolve_client_ip, resolve_scheme, ListenerInfo, Shared};
+use crate::server::{parse_host_header, resolve_client_ip, resolve_scheme, Binding, Shared};
 
 /// Initial request buffer; most request heads fit.
 const READ_BUFFER: usize = 4096;
@@ -80,6 +80,8 @@ pub(crate) enum Exit<S> {
     Closed,
     /// The general path must continue, starting with these unprocessed bytes.
     HandOff(S, Bytes),
+    /// The configuration was reloaded; these bytes are the next request.
+    Superseded(S, Bytes),
 }
 
 /// What to do after one request.
@@ -177,10 +179,8 @@ enum Parsed {
 pub(crate) struct Connection<'a, S> {
     pub(crate) stream: S,
     scheme: Scheme,
-    /// The server block selected by SNI, which `Host` must agree with.
-    tls_server: Option<usize>,
+    binding: &'a Binding,
     pub(crate) shared: &'a Arc<Shared>,
-    listener: &'a Arc<ListenerInfo>,
     peer_ip: IpAddr,
     peer_trusted: bool,
     pub(crate) buffer: Vec<u8>,
@@ -205,29 +205,31 @@ pub(crate) struct Facts<'a> {
     pub(crate) close: bool,
 }
 
-/// Serve requests until the connection closes or needs the general path.
+/// Serve requests until the connection closes or needs the general path, starting
+/// with the bytes in `read`.
 pub(crate) async fn serve<S: Transport>(
     stream: S,
+    read: Bytes,
     peer_ip: IpAddr,
     scheme: Scheme,
-    tls_server: Option<usize>,
-    listener: &Arc<ListenerInfo>,
-    shared: &Arc<Shared>,
+    binding: &Binding,
     shutdown: watch::Receiver<bool>,
 ) -> Exit<S> {
+    let shared = &binding.shared;
     let idle = shared.config.timeouts.keep_alive_idle;
     let trusted = &shared.config.http.trusted_proxies;
+    let mut buffer = vec![0; read.len().max(READ_BUFFER)];
+    buffer[..read.len()].copy_from_slice(&read);
     let mut conn = Connection {
         stream,
         scheme,
-        tls_server,
+        binding,
         shared,
-        listener,
         peer_ip,
         peer_trusted: trusted.iter().any(|net| net.contains(&peer_ip)),
-        buffer: vec![0; READ_BUFFER],
+        buffer,
         start: 0,
-        end: 0,
+        end: read.len(),
         out: Vec::with_capacity(512),
         timer: Timer::new(Instant::now() + idle),
         body_unread: false,
@@ -240,6 +242,10 @@ pub(crate) async fn serve<S: Transport>(
             Ok(None) => return conn.hand_off(),
             Err(_) => return Exit::Closed,
         };
+        if shared.is_superseded() && !binding.last {
+            let rest = conn.unserved();
+            return Exit::Superseded(conn.stream, rest);
+        }
         match conn.handle(&request).await {
             Ok(Next::KeepAlive) => conn.start = conn.buffered_body(&request).end,
             Ok(Next::HandOff) => return conn.hand_off(),
@@ -257,8 +263,12 @@ pub(crate) async fn serve<S: Transport>(
 
 impl<S: Transport> Connection<'_, S> {
     fn hand_off(self) -> Exit<S> {
-        let rest = Bytes::copy_from_slice(&self.buffer[self.start..self.end]);
+        let rest = self.unserved();
         Exit::HandOff(self.stream, rest)
+    }
+
+    fn unserved(&self) -> Bytes {
+        Bytes::copy_from_slice(&self.buffer[self.start..self.end])
     }
 
     /// The part of the request body that is in the read buffer.
@@ -413,14 +423,20 @@ impl<S: Transport> Connection<'_, S> {
             server: server_index,
             client_ip,
             started,
-            close: !request.keep_alive || self.shutdown.started(),
+            close: !request.keep_alive || self.binding.last || self.shutdown.started(),
         };
 
         let target = &self.buffer[request.target.clone()];
         let raw_path = target.split(|&b| b == b'?').next().unwrap_or(target);
         let is_read = matches!(request.method, "GET" | "HEAD");
         if is_read && !request.has_range {
-            if let Some(file) = file_cache::lookup(server_index, raw_path, started.into_std()).await
+            if let Some(file) = file_cache::lookup(
+                shared.generation,
+                server_index,
+                raw_path,
+                started.into_std(),
+            )
+            .await
             {
                 if is_denied(&file.route, client_ip) {
                     return Ok(Next::HandOff);
@@ -447,7 +463,15 @@ impl<S: Transport> Connection<'_, S> {
         match &route.action {
             RouteAction::Static { .. } if request.has_range || !is_read => Ok(Next::HandOff),
             RouteAction::Static { .. } => {
-                let file = file_cache::load(config, server_index, raw_path, &path, route).await;
+                let file = file_cache::load(
+                    config,
+                    shared.generation,
+                    server_index,
+                    raw_path,
+                    &path,
+                    route,
+                )
+                .await;
                 let Some(file) = file else {
                     return Ok(Next::HandOff);
                 };
@@ -523,18 +547,22 @@ impl<S: Transport> Connection<'_, S> {
         }
         let name = parse_host_header(std::str::from_utf8(raw).ok()?)?;
         let config = &self.shared.config;
-        let found = self
-            .listener
+        let listener = &self.binding.listener;
+        let found = listener
             .servers
             .iter()
             .copied()
             .find(|&index| config.servers[index].server_names.contains(&name));
         let index = match (found, config.http.unknown_host) {
             (Some(index), _) => index,
-            (None, UnknownHost::Default) => *self.listener.servers.first()?,
+            (None, UnknownHost::Default) => *listener.servers.first()?,
             (None, UnknownHost::Reject) => return None,
         };
-        if self.tls_server.is_some_and(|expected| expected != index) {
+        if self
+            .binding
+            .tls_server
+            .is_some_and(|expected| expected != index)
+        {
             return None;
         }
         self.last_host = Some((raw.to_vec(), index));

@@ -58,6 +58,12 @@ A partial bind failure aborts startup before any task is spawned, so no half-bou
 
 The runtime snapshot is shared via `Arc<Config>`. Nothing in request handling rereads the configuration file. Reload is not implemented (P1), so there is no swap path yet.
 
+## Reload
+
+`Shared` in `src/server.rs` is one configuration with everything built from it: TLS contexts, upstream pools of the general path, and listener tables. It is never changed. `RunningServer::reload` builds a new one, binds new addresses, and only then swaps it into `Live`, which holds what outlives a configuration: the workers, the connection count, and the newest `Shared`. The replaced one is marked as superseded.
+
+Each connection holds a `Binding` to one `Shared` and checks the mark, a single relaxed load, before it serves a request. On the fast path a superseded connection leaves the loop with the unserved bytes and enters it again with a new binding, which also drops everything derived from the old configuration. On the general path the service function switches the context. The file cache is tagged with the generation of the configuration.
+
 ## Request lifecycle
 
 ```text
@@ -152,6 +158,7 @@ The admin listener is a separate plain-HTTP/1.1 accept loop. It serves only `GET
 - `tests/proxy.rs` — forwarding headers, hop-by-hop removal, streaming, retry behavior, upstream failures.
 - `tests/tls_https.rs` — HTTPS serving, SNI selection, 421 on Host/SNI mismatch, ALPN, TLS minimum versions, cert/key mismatch validation.
 - `tests/observability.rs` — logging and metrics/admin behavior.
+- `tests/reload.rs` — reload on both paths, also under load.
 - `tests/rate_limit.rs` — rate limits on both paths.
 - `tests/fast_body.rs` — requests with a body on the fast and the general path, compared with each other: forwarding, limits, early answers, no repeats.
 - `tests/fast_path.rs` — cache freshness, mixing both paths on one connection, upstream framings, stale pooled connections, shutdown.

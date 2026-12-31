@@ -968,3 +968,50 @@ async fn proxied_bodies_arrive_intact_over_tls() {
     assert_eq!(upstream.requests.lock().unwrap().len(), 8);
     ts.stop().await;
 }
+
+// ---------------------------------------------------------------------------
+// Reload
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn reload_changes_certificates_and_keeps_tls_connections() {
+    let dir = tempfile::tempdir().unwrap();
+    write_two_sites(dir.path());
+    let text = two_tls_servers("reject");
+    let mut ts = start_server(&text, dir.path()).await;
+    let addr = ts.data_addr();
+    let mut conn = tls_connect(addr, "localhost").await;
+    let mut other = tls_connect(addr, "other.test").await;
+    for host in ["localhost", "other.test"] {
+        let conn = if host == "localhost" {
+            &mut conn
+        } else {
+            &mut other
+        };
+        assert_eq!(get(conn, host, "/").await.status, 200);
+    }
+
+    // `localhost` moves behind another block and gets another certificate;
+    // `other.test` is gone.
+    let next = text
+        .replace("localhost.pem", "other.test.pem")
+        .replace("localhost.key", "other.test.key")
+        .replace("[\"other.test\"]", "[\"new.test\"]")
+        .replace("site_localhost", "site_other");
+    let (config, _) = parse_config_str_with_base(&next, dir.path()).unwrap();
+    ts.running.reload(config).unwrap();
+
+    let response = get(&mut conn, "localhost", "/").await;
+    assert_eq!(response.body_string(), "other site");
+    assert_eq!(response.header("connection"), None);
+    // A name that is no longer served gets one more answer from the old
+    // configuration, and then its connection closes.
+    let response = get(&mut other, "other.test", "/only-other.txt").await;
+    assert_eq!(response.body_string(), "other only");
+    assert_eq!(response.header("connection"), Some("close"));
+    assert!(other.read_to_end().await.is_empty());
+
+    let fresh = tls_connect(addr, "localhost").await;
+    assert_eq!(peer_leaf(&fresh), leaf_der("other.test.pem"));
+    ts.stop().await;
+}

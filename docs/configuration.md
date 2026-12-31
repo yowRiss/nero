@@ -22,7 +22,7 @@ This guide explains how NERO 0.1.0 actually interprets its configuration. It com
 - `root` (on static routes), `tls.cert`, and `tls.key` are resolved against the **directory containing the configuration file** when they are relative; absolute paths are used as-is. They are not resolved against the process working directory. A config in `/etc/nero/nero.toml` with `root = "www"` serves `/etc/nero/www`.
 - `root` is canonicalized when the file is loaded: symlinks are followed, `.` and `..` are collapsed, and the resulting absolute path is what file lookups are checked against. The directory must exist, be a directory, and be readable and traversable by the NERO user at load time. `nero check` performs the same filesystem checks as `nero run`.
 - `tls.cert` and `tls.key` are read and parsed during loading (by both `check` and `run`). A missing or unreadable file, invalid PEM, or a certificate/key mismatch fails the load.
-- The validated configuration is an immutable snapshot. NERO never rereads the file while serving, and 0.1.0 has **no reload**: `SIGHUP` is not handled (the default action terminates the process). Restart NERO to apply changes. `nero check` only validates a file; it does not signal a running server.
+- The validated configuration is an immutable snapshot. NERO reads the file at startup and again on `SIGHUP`; see [Reload](#reload). `nero check` only validates a file; it does not signal a running server.
 
 ## Validation, errors, and warnings
 
@@ -59,6 +59,17 @@ Warnings are printed on stderr by both `nero check` and `nero run`, and are addi
 
 Related runtime limits that are not config warnings: the accept backlog is 1024; a low file-descriptor limit can cause accept failures, which are logged as `accept.fd_exhausted` with a brief backoff. Set a higher `LimitNOFILE` in your service manager.
 
+## Reload
+
+`kill -HUP <pid>` (or `systemctl reload nero`) makes NERO read the file again.
+
+- The new file goes through the same checks as at startup, including document roots, certificates, and new listen addresses. If anything fails, NERO logs `config.reload_failed` with the reason, prints it to stderr, and keeps running with the old configuration.
+- On success NERO logs `config.reloaded`. Client connections stay open: a request that is being served finishes with the old configuration, and the next request on the same connection uses the new one. Certificates are read again and used for new handshakes.
+- Listen addresses can be added and removed. A removed address stops accepting, its requests finish within `runtime.shutdown_timeout`, and its idle connections close. The admin address can change too. An address that overlaps one in use, such as `127.0.0.1:80` while `0.0.0.0:80` is open, cannot be bound, so that change needs a restart.
+- A connection the new configuration cannot serve (its TLS host name was removed, or its address switched between HTTP and HTTPS) gets one more answer from the old configuration with `Connection: close`.
+- Routes whose `rate_limit` did not change keep their buckets, so a reload does not hand out new bursts. Metrics continue.
+- `runtime.worker_threads` needs a restart; NERO logs `config.restart_required`. Header limits and connection timeouts of a connection that is already on the general path stay as they were.
+
 ## What 0.1.0 rejects
 
 The following options are P1 (0.2.0) features. Their presence is a validation error of the form `option \`<name>\` is not supported in 0.1.0 (planned for 0.2.0)` at the location shown, with a `fix:` telling you to remove it. They are rejected before other validation, so a configuration that uses them never starts.
@@ -75,7 +86,7 @@ The following options are P1 (0.2.0) features. Their presence is a validation er
 What this means in practice:
 
 - No gzip/Brotli response compression (`compression.*`), no HTTP/2 and no `h2` ALPN (`http2.*`).
-- No reload (`SIGHUP`), and no certificate reload or expiry warning.
+- No certificate expiry warning.
 - No load balancing, failover, passive/active health checks, or per-target connection limits. Each upstream has exactly one target.
 - No redirect route action. The only redirect is HTTP-to-HTTPS via `redirect_to_https` on a server block.
 - No `strip_prefix` or `proxy_headers` on routes. Proxy requests forward the original path and query.
@@ -189,7 +200,7 @@ rate_limit = { requests_per_second = 5, burst = 10 }
 - Access record fields are exactly: `request_id`, `client_ip`, `host`, `method`, `path`, `status`, `bytes`, `duration_ms`, `upstream`, in addition to `timestamp`, `level` (`info`), and `event` (`access`). `path` is the original request path including the query string; `host` is the raw `Host` header or `-`; `bytes` is the number of response body bytes written; `duration_ms` is measured from request receipt to completion of the response body; `upstream` is `-` for static routes and the upstream `IP:port` for proxy routes. The record is written when the response body finishes (or is dropped), so aborted responses are also recorded, with the status that was chosen.
 - Request headers are never logged. In particular `Authorization`, `Cookie`, and `Set-Cookie` values are never emitted; only the fields above are included. (The request path and query are logged as sent, so do not put secrets in URLs.)
 - Logging does not block request processing: lines are handed to a bounded queue of 1 MiB and written by a dedicated thread, which collects them for up to 10 ms. If the queue is full (slow or blocked stdout), new records are dropped and an internal drop counter is incremented. The drop count is not exposed through the admin API or a log event in 0.1.0; treat a missing log line under load as a signal to give stdout more headroom.
-- Startup diagnostics include `listener.started` (address, tls), `admin.started`, `server.started` (version, worker_threads, listeners), `server.ready` (config path, data_addrs), `server.shutdown_requested`, and `server.stopped`. Operational events include `connection.limit_reached`, `accept.fd_exhausted`, `tls.handshake_failed`, `tls.handshake_timeout`, connection panics (`connection.panic`), and debug-level accept/connection errors. Failed upstream requests are visible through the access record and metrics, not as separate warning events.
+- Startup diagnostics include `listener.started` (address, tls), `admin.started`, `server.started` (version, worker_threads, listeners), `server.ready` (config path, data_addrs), `config.reloaded`, `config.reload_failed`, `listener.stopping`, `server.shutdown_requested`, and `server.stopped`. Operational events include `connection.limit_reached`, `accept.fd_exhausted`, `tls.handshake_failed`, `tls.handshake_timeout`, connection panics (`connection.panic`), and debug-level accept/connection errors. Failed upstream requests are visible through the access record and metrics, not as separate warning events.
 
 ## Monitoring
 
@@ -338,5 +349,5 @@ Both TLS blocks must be on the same listener address and agree on `tls.min_versi
 - A multi-range request receives the full file (`200`); only a single range is honored. Traversal (`..`) in a request path yields `403`, while malformed encoding, NUL, and non-absolute paths yield `400`.
 - Connections rejected by `max_connections` get an immediate `503` and count as `failed_requests`; `4xx` responses are not counted as failed requests.
 - `X-Forwarded-For` sent to an upstream contains only the resolved client IP (not the incoming chain), and `Forwarded` is removed. Retries require an idempotent method and a provably empty body and go to the same target; upstream `5xx` responses are not retried.
-- TLS certificate expiry is neither checked nor warned about in 0.1.0; ALPN offers only `http/1.1`; there is no reload and `SIGHUP` is not handled.
+- TLS certificate expiry is neither checked nor warned about in 0.1.0; ALPN offers only `http/1.1`; replaced certificates are used after a [reload](#reload).
 - `root`/`tls.cert`/`tls.key` are the only path-valued options. `max_header_bytes`/`max_headers` over-limit returns `431`. Upstream targets cannot be host names.
