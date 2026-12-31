@@ -9,7 +9,7 @@ that matters. The servers take turns, with a fresh process for every run.
 Usage:
   bench/mixed.py                      # 5 rounds at 5,000 requests/s
   bench/mixed.py --rate 0             # back to back instead of a fixed rate
-  bench/mixed.py --nero path/to/nero  # compare another build
+  bench/mixed.py --base old/nero --variants base:on,nero:on,nginx:on
   bench/mixed.py --help
 
 See bench/README.md for the method and the output files.
@@ -212,11 +212,11 @@ def server_command(variant, args, work):
         "dir": work,
     }
     engine, _, logging = variant.partition(":")
-    if engine == "nero":
+    if engine in ("nero", "base"):
         values["access_log"] = "false" if logging == "off" else "true"
         config = work / "nero.toml"
         config.write_text(NERO_CONFIG.format(**values))
-        return [args.nero, "run", "-c", config]
+        return [getattr(args, engine), "run", "-c", config]
     values["access_log"] = {
         "off": "off",
         "on": f"{log} access",
@@ -233,7 +233,7 @@ def run_once(variant, args, server_cpus, client_cpus):
         log = work / "access.log"
         command = server_command(variant, args, work)
         # NERO logs to standard output, nginx to the file named in its config.
-        output = open(log if variant.startswith("nero") else work / "out", "wb")
+        output = open(work / "out" if variant.startswith("nginx") else log, "wb")
         server = subprocess.Popen(
             command,
             stdout=output,
@@ -352,6 +352,7 @@ def main():
         description="Mixed GET/POST proxy benchmark: NERO against nginx."
     )
     parser.add_argument("--nero", default=str(release / "nero"))
+    parser.add_argument("--base", help="an older NERO build for the engine name `base`")
     parser.add_argument("--bench", default=str(release / "nero-bench"))
     parser.add_argument("--nginx", default=shutil.which("nginx"))
     parser.add_argument("--rounds", type=int, default=5)
@@ -377,7 +378,9 @@ def main():
     variants = args.variants.split(",")
     if any(variant.startswith("nginx") for variant in variants) and not args.nginx:
         die("nginx is not installed; pass --nginx PATH or --variants nero:off,nero:on")
-    for binary in (args.nero, args.bench):
+    if any(variant.startswith("base") for variant in variants) and not args.base:
+        die("the engine name `base` needs --base PATH")
+    for binary in filter(None, (args.nero, args.base, args.bench)):
         if not os.access(binary, os.X_OK):
             die(f"missing {binary}; run cargo build --release first")
     server_cpus, client_cpus = default_cpus()

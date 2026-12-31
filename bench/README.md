@@ -93,7 +93,7 @@ cargo build --release
 bench/mixed.py                                       # A: 5,000 requests/s, upstream answers at once
 bench/mixed.py --rate 1100 --upstream-delay 240      # B: a slow application, ~270 requests waiting
 bench/mixed.py --rate 0 --upstream-delay 250         # C: back to back, connections move in step
-bench/mixed.py --nginx /path/to/nginx --nero /path/to/other/nero --variants nero:on,nginx:on
+bench/mixed.py --base /path/to/old/nero --variants base:on,nero:on,nginx:on
 ```
 
 - **Fixed rate.** Both servers handle the same requests in the same time, so CPU time per request is comparable. A request that waits for the previous one on its connection counts the wait as latency.
