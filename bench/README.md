@@ -1,11 +1,12 @@
 # NERO benchmarks
 
-Two scripts live here:
+Three scripts live here:
 
 | Script | What it does |
 | --- | --- |
 | [`run.sh`](run.sh) | Short, repeated throughput/latency runs for four scenarios: 1 KiB static, 64 KiB static, ~8 MiB static streaming, and a reverse proxy of the 1 KiB file through a second NERO instance. Also measures startup time and idle RSS. |
 | [`soak.sh`](soak.sh) | Sustained load against a static NERO instance with periodic `/proc` RSS/CPU sampling and a memory-stability check. Defaults to 72 hours; a short duration is a smoke test. |
+| [`mixed.py`](mixed.py) | Mixed GET/POST traffic through the reverse proxy, NERO and nginx taking turns: CPU time per request, latency, and memory, with access logs on and off. |
 
 The latest local run is recorded in [`RESULTS.md`](RESULTS.md). Raw output from a run is written to `bench/results/<UTC timestamp>/` (ignored by Git) with `bench/results/latest` pointing at the newest run.
 
@@ -14,7 +15,7 @@ The latest local run is recorded in [`RESULTS.md`](RESULTS.md). Raw output from 
 The rules below follow the Technical Design (§11). They describe the target measurement setup; `run.sh` is the local, self-contained baseline.
 
 - **Separate load generator machine.** For publishable numbers, run the load generator on a different host over a real network (ideally 10 GbE), not on the server host. `run.sh` runs both on the same machine, so the client, the server, and any background jobs share CPU and memory: treat its numbers as a local regression baseline, not a capacity claim.
-- **Constant-rate latency.** Use a constant-rate, open-loop tool such as [`wrk2`](https://github.com/giltene/wrk2) (`wrk2 -R <rate> -D <seconds>`) or [`oha`](https://github.com/hatoo/oha) (`oha -q <rate> -z <seconds>`) for latency at a target rate. `nero-bench` is a closed-loop client: each connection sends its next request only after the previous response completes. It reports the maximum throughput it can sustain and the latency at that throughput. It does not offer request pacing, so it cannot measure latency at 70% of peak; use wrk2/oha for that. With 64 connections, coordinated omission is limited but not zero.
+- **Constant-rate latency.** Use a constant-rate, open-loop tool such as [`wrk2`](https://github.com/giltene/wrk2) (`wrk2 -R <rate> -D <seconds>`) or [`oha`](https://github.com/hatoo/oha) (`oha -q <rate> -z <seconds>`) for latency at a target rate. `nero-bench` is a closed-loop client: each connection sends its next request only after the previous response completes. It reports the maximum throughput it can sustain and the latency at that throughput. `run.sh` uses it without `--rate`, so it does not measure latency at 70% of peak; use wrk2/oha for that. With 64 connections, coordinated omission is limited but not zero.
 - **Identical configurations.** Match TLS (off for the baseline), logging/access logs (off), compression (off), worker/thread settings (`worker_processes auto` / default), keep-alive, and the same four files and request paths. NGINX normally has `sendfile on`; the sample config enables it, which is a real feature difference, not a hidden advantage. NERO's static path is buffered 64 KiB and has no `sendfile`/`io_uring` yet.
 - **Repeat and report spread.** Run each measurement at least five times and report the median, minimum, and maximum (the harness does this). A single run is not a result.
 - **Record hardware and versions.** Capture `uname -a`, CPU model/core count, memory, kernel, Rust version, NERO version, and build profile. `run.sh` writes this to `system.txt`; CPU frequency scaling, thermal state, and background load on the host affect results.
@@ -47,7 +48,7 @@ The rules below follow the Technical Design (§11). They describe the target mea
       --connections 64 --duration 5 --warmup 1 --json
   ```
 
-  `--host` is an alias for `--url`; a URL without a scheme is treated as `http://`. Only plain HTTP is supported (no TLS or HTTP/2). Request bodies are not sent. `--duration`, `--warmup`, `--connections`, `--path`, `--timeout`, and repeatable `--header "Name: value"` are available (`nero-bench --help`). Output is either a short human summary or one JSON object with `--json`.
+  `--host` is an alias for `--url`; a URL without a scheme is treated as `http://`. Only plain HTTP is supported (no TLS or HTTP/2). `--post-percent` adds JSON `POST` requests, `--rate` sends at a fixed total rate, and `--serve ADDR` runs a JSON upstream (see [Mixed proxy benchmark](#mixed-proxy-benchmark)). `--duration`, `--warmup`, `--connections`, `--path`, `--timeout`, and repeatable `--header "Name: value"` are available (`nero-bench --help`). Output is either a short human summary or one JSON object with `--json`.
 - The client and the server share the host in `run.sh`. With high request rates the client can itself become the bottleneck, especially for the 1 KiB scenario. Compare against a client-only run or use a separate host before drawing conclusions.
 
 ### Environment variables for `run.sh`
@@ -82,6 +83,28 @@ In `bench/results/<timestamp>/`:
 - `idle_rss.json` — idle `VmRSS`/`VmHWM`/thread count with admin disabled.
 - `post_load_rss.json` — main instance RSS after the scenarios (admin enabled, access log disabled).
 - `logs/{main,upstream,proxy,idle}.log` — NERO startup/error logs. With access logs disabled and `level = "warn"` these are normally empty.
+
+## Mixed proxy benchmark
+
+`bench/mixed.py` models a web application: 300 keep-alive connections, 70% `POST` with JSON bodies of 200–1000 bytes and 30% `GET`, browser-sized request headers, proxied to a local JSON upstream.
+
+```bash
+cargo build --release
+bench/mixed.py                                       # A: 5,000 requests/s, upstream answers at once
+bench/mixed.py --rate 1100 --upstream-delay 240      # B: a slow application, ~270 requests waiting
+bench/mixed.py --rate 0 --upstream-delay 250         # C: back to back, connections move in step
+bench/mixed.py --nginx /path/to/nginx --nero /path/to/other/nero --variants nero:on,nginx:on
+```
+
+- **Fixed rate.** Both servers handle the same requests in the same time, so CPU time per request is comparable. A request that waits for the previous one on its connection counts the wait as latency.
+- **CPU time** is read from the scheduler (`/proc/<pid>/task/*/schedstat`) for all threads and processes of the server, divided by all requests including the warm-up. The user/system split has a 10 ms resolution and is less precise than the total.
+- **Pinning.** The server and the client with the upstream run on separate CPUs. On hybrid Intel CPUs the server gets the E-cores. Compare results only when they used the same CPUs.
+- **Runs** alternate between servers with a fresh process each time; the table shows the median and the range of 5 rounds.
+- **Memory** is read while all connections are open. PSS counts shared pages once and is the fair figure for nginx's several processes; RSS counts them once per process.
+- **nginx** uses upstream `keepalive`, HTTP/1.1 with an empty `Connection` header, in-memory body buffers, and a JSON log with the same fields. `nginx:on` writes every line at once, `nginx:buffered` uses `buffer=32k flush=1s`.
+- **`log lost`** compares the number of access-log lines with the number of requests, because NERO drops records when its queue is full.
+
+Every run writes `results.json` (settings, summary, and each run) and `summary.md` to `bench/results/mixed-<timestamp>/`.
 
 ## Soak harness
 

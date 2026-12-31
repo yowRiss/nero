@@ -5,6 +5,11 @@
 //! sends `GET <path> HTTP/1.1` requests back to back on that connection, and
 //! measures the time from sending a request to the last byte of the response.
 //!
+//! `--post-percent` mixes in `POST` requests with JSON bodies, and `--rate`
+//! sends at a fixed total rate instead of back to back. With `--rate`, a request
+//! that is late because the previous one was still running counts its waiting
+//! time as latency. `--serve` runs a small JSON upstream for proxy benchmarks.
+//!
 //! It speaks plain HTTP/1.1 only (no TLS, no HTTP/2, no pipelining). That is
 //! enough to benchmark the HTTP request path and the static/proxy handlers of
 //! NERO. For constant-rate latency tests against other servers use `wrk2` or
@@ -16,6 +21,7 @@
 //! output tells you how many samples the percentiles are based on.
 
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 
 use clap::{ArgAction, Parser};
@@ -44,8 +50,22 @@ const RETRY_DELAY: Duration = Duration::from_millis(25);
 )]
 struct Args {
     /// Base URL, e.g. http://127.0.0.1:18080 (`--host` is accepted as an alias)
-    #[arg(long = "url", alias = "host", value_name = "URL")]
+    #[arg(
+        long = "url",
+        alias = "host",
+        value_name = "URL",
+        required_unless_present = "serve",
+        default_value = ""
+    )]
     url: String,
+
+    /// Run a JSON upstream on this address instead of generating load
+    #[arg(long, value_name = "ADDR", conflicts_with = "url")]
+    serve: Option<String>,
+
+    /// With --serve: milliseconds to wait before every response
+    #[arg(long, default_value_t = 0, requires = "serve")]
+    serve_delay: u64,
 
     /// Request path appended to the URL's path prefix
     #[arg(long, default_value = "/")]
@@ -62,6 +82,22 @@ struct Args {
     /// Warm-up duration in seconds (traffic during warm-up is not recorded)
     #[arg(long, default_value_t = 1)]
     warmup: u64,
+
+    /// Share of requests sent as POST with a JSON body, 0-100
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..=100))]
+    post_percent: u8,
+
+    /// Smallest POST body in bytes
+    #[arg(long, default_value_t = 200)]
+    body_min: usize,
+
+    /// Largest POST body in bytes
+    #[arg(long, default_value_t = 1000)]
+    body_max: usize,
+
+    /// Total requests per second over all connections (0: back to back)
+    #[arg(long, default_value_t = 0)]
+    rate: u64,
 
     /// Extra request header, repeatable (e.g. --header "Accept: */*")
     #[arg(long = "header", value_name = "NAME: VALUE", action = ArgAction::Append)]
@@ -424,6 +460,8 @@ fn protocol_error(message: &str) -> io::Error {
 /// Per-connection counters and a bounded reservoir of latency samples (µs).
 struct WorkerStats {
     requests: u64,
+    /// Completed requests including the warm-up.
+    all_requests: u64,
     body_bytes: u64,
     errors: u64,
     non_2xx: u64,
@@ -437,6 +475,7 @@ impl WorkerStats {
     fn new(sample_cap: usize, seed: u64) -> WorkerStats {
         WorkerStats {
             requests: 0,
+            all_requests: 0,
             body_bytes: 0,
             errors: 0,
             non_2xx: 0,
@@ -482,28 +521,94 @@ fn worker_cap(connections: usize) -> usize {
     (SAMPLE_BUDGET / connections.max(1)).max(1)
 }
 
-async fn worker(
+/// Requests per cycle of a mixed workload; the mix is exact over one cycle.
+const MIX: usize = 100;
+
+/// A JSON object of exactly `len` bytes (at least 13).
+fn json_body(len: usize) -> String {
+    let filler = "The quick brown fox jumps over the lazy dog. ";
+    let text: String = filler.chars().cycle().take(len.max(13) - 13).collect();
+    format!("{{\"answer\":\"{text}\"}}")
+}
+
+/// Build the request cycle: `post_percent` POSTs with body sizes spread evenly
+/// from `body_min` to `body_max`, in a fixed pseudo-random order.
+fn build_requests(
+    path: &str,
+    headers: &str,
+    post_percent: usize,
+    body_min: usize,
+    body_max: usize,
+) -> Vec<Vec<u8>> {
+    let get = format!("GET {path} HTTP/1.1\r\n{headers}\r\n").into_bytes();
+    if post_percent == 0 {
+        return vec![get];
+    }
+    let mut requests = vec![get; MIX - post_percent];
+    for index in 0..post_percent {
+        let step = (body_max - body_min) * index / (post_percent - 1).max(1);
+        let body = json_body(body_min + step);
+        requests.push(
+            format!(
+                "POST {path} HTTP/1.1\r\n{headers}Content-Type: application/json\r\n\
+                 Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .into_bytes(),
+        );
+    }
+    let mut random = WorkerStats::new(1, 0x2545_f491_4f6c_dd1d);
+    for index in (1..requests.len()).rev() {
+        let other = random.next_random() % (index as u64 + 1);
+        requests.swap(index, other as usize);
+    }
+    requests
+}
+
+/// Everything the workers have in common.
+struct Plan {
     target_addr: String,
-    request: Vec<u8>,
+    requests: Vec<Vec<u8>>,
+    /// Time between two requests on one connection; `None` is back to back.
+    interval: Option<Duration>,
     measure_start: Instant,
     measure_end: Instant,
     request_timeout: Duration,
+}
+
+async fn worker(
+    plan: Arc<Plan>,
+    index: usize,
+    first_send: Instant,
     sample_cap: usize,
     seed: u64,
 ) -> WorkerStats {
     let mut stats = WorkerStats::new(sample_cap, seed);
     let mut conn: Option<Conn> = None;
     let mut failures_since_connect = 0u32;
+    // Every connection starts elsewhere in the cycle.
+    let mut position = index;
+    let mut scheduled = first_send;
+    let Plan {
+        target_addr,
+        requests,
+        interval,
+        measure_start,
+        measure_end,
+        request_timeout,
+    } = &*plan;
+    let (measure_start, measure_end) = (*measure_start, *measure_end);
+    let (interval, request_timeout) = (*interval, *request_timeout);
 
     loop {
         let now = Instant::now();
-        if now >= measure_end {
+        if now >= measure_end || (interval.is_some() && scheduled >= measure_end) {
             break;
         }
         let measuring = now >= measure_start;
 
         if conn.is_none() {
-            match tokio::time::timeout(request_timeout, Conn::connect(&target_addr)).await {
+            match tokio::time::timeout(request_timeout, Conn::connect(target_addr)).await {
                 Ok(Ok(new_conn)) => {
                     conn = Some(new_conn);
                     failures_since_connect = 0;
@@ -523,17 +628,30 @@ async fn worker(
             }
         }
 
-        let request_start = Instant::now();
+        let mut request_start = Instant::now();
+        if let Some(interval) = interval {
+            if request_start < scheduled {
+                // The timer may fire late; that delay is not the server's.
+                tokio::time::sleep_until(scheduled).await;
+                request_start = Instant::now();
+            } else {
+                request_start = scheduled;
+            }
+            scheduled += interval;
+        }
         let measuring_request = request_start >= measure_start;
         let Some(active) = conn.as_mut() else {
             continue;
         };
-        let result = tokio::time::timeout(request_timeout, active.round_trip(&request)).await;
+        let request = &requests[position % requests.len()];
+        position += 1;
+        let result = tokio::time::timeout(request_timeout, active.round_trip(request)).await;
 
         match result {
             Ok(Ok(info)) => {
                 let latency_us =
                     u64::try_from(request_start.elapsed().as_micros()).unwrap_or(u64::MAX);
+                stats.all_requests += 1;
                 if measuring_request {
                     stats.record(latency_us, info.body_bytes, info.status);
                 }
@@ -564,6 +682,7 @@ async fn worker(
 
 struct Totals {
     requests: u64,
+    all_requests: u64,
     errors: u64,
     non_2xx: u64,
     body_bytes: u64,
@@ -575,6 +694,7 @@ impl Totals {
     fn new(cap_hint: usize) -> Totals {
         Totals {
             requests: 0,
+            all_requests: 0,
             errors: 0,
             non_2xx: 0,
             body_bytes: 0,
@@ -585,6 +705,7 @@ impl Totals {
 
     fn merge(&mut self, stats: WorkerStats) {
         self.requests += stats.requests;
+        self.all_requests += stats.all_requests;
         self.errors += stats.errors;
         self.non_2xx += stats.non_2xx;
         self.body_bytes = self.body_bytes.saturating_add(stats.body_bytes);
@@ -602,7 +723,82 @@ fn percentile_ms(sorted_us: &[u64], fraction: f64) -> f64 {
     sorted_us[index] as f64 / 1000.0
 }
 
+/// Answer every request with a small JSON document until killed. `POST`
+/// answers are short; others are about 1 KiB. Unexpected framing gets a `400`,
+/// so a proxy that corrupts the message boundaries shows up as an error.
+async fn serve(addr: &str, delay: Duration) -> Result<bool, String> {
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .map_err(|err| format!("cannot listen on {addr}: {err}"))?;
+    loop {
+        match listener.accept().await {
+            Ok((stream, _)) => {
+                tokio::spawn(async move {
+                    // The peer closing its connection is the normal end.
+                    let _ = serve_connection(stream, delay).await;
+                });
+            }
+            Err(_) => tokio::time::sleep(RETRY_DELAY).await,
+        }
+    }
+}
+
+async fn serve_connection(stream: TcpStream, delay: Duration) -> io::Result<()> {
+    let respond = |body: &str| {
+        format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+             date: Thu, 01 Jan 2026 00:00:00 GMT\r\n\r\n{body}",
+            body.len()
+        )
+    };
+    let saved = respond("{\"saved\":true}");
+    let document = respond(&json_body(1024));
+    stream.set_nodelay(true)?;
+    let mut conn = Conn {
+        reader: BufReader::with_capacity(16 * 1024, stream),
+        line: Vec::with_capacity(512),
+        scratch: vec![0u8; 16 * 1024],
+    };
+    loop {
+        conn.read_line().await?;
+        let line = trim_line_end(&conn.line)?;
+        let is_post = line.starts_with("POST ");
+        let mut valid = line.ends_with(" HTTP/1.1");
+        let mut length = 0;
+        loop {
+            conn.read_line().await?;
+            let line = trim_line_end(&conn.line)?;
+            if line.is_empty() {
+                break;
+            }
+            let Some((name, value)) = line.split_once(':') else {
+                valid = false;
+                continue;
+            };
+            if name.eq_ignore_ascii_case("content-length") {
+                length = value.trim().parse().unwrap_or(0);
+            } else if name.eq_ignore_ascii_case("transfer-encoding") {
+                valid = false;
+            }
+        }
+        if !valid || (is_post && length == 0) {
+            let refusal =
+                "HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\n\r\n";
+            return conn.reader.get_mut().write_all(refusal.as_bytes()).await;
+        }
+        conn.read_exact_discard(length).await?;
+        if !delay.is_zero() {
+            tokio::time::sleep(delay).await;
+        }
+        let response = if is_post { &saved } else { &document };
+        conn.reader.get_mut().write_all(response.as_bytes()).await?;
+    }
+}
+
 async fn run(args: Args) -> Result<bool, String> {
+    if let Some(addr) = &args.serve {
+        return serve(addr, Duration::from_millis(args.serve_delay)).await;
+    }
     let target = parse_target(&args.url)?;
     validate_path(&args.path)?;
     if args.connections == 0 {
@@ -613,6 +809,10 @@ async fn run(args: Args) -> Result<bool, String> {
     }
     if args.timeout == 0 {
         return Err("--timeout must be at least 1 second".to_string());
+    }
+
+    if args.body_min < 13 || args.body_max < args.body_min {
+        return Err("--body-min must be at least 13 and at most --body-max".to_string());
     }
 
     let mut headers = Vec::with_capacity(args.header.len());
@@ -627,17 +827,23 @@ async fn run(args: Args) -> Result<bool, String> {
     }
 
     let request_path = format!("{}{}", target.prefix, args.path);
-    let mut request = format!("GET {request_path} HTTP/1.1\r\n");
+    let mut header_lines = String::new();
     if !custom_host {
-        request.push_str(&format!("Host: {}\r\n", target.authority));
+        header_lines.push_str(&format!("Host: {}\r\n", target.authority));
     }
     for header in &headers {
-        request.push_str(header);
-        request.push_str("\r\n");
+        header_lines.push_str(header);
+        header_lines.push_str("\r\n");
     }
-    request.push_str("\r\n");
-    let request = request.into_bytes();
-
+    let requests = build_requests(
+        &request_path,
+        &header_lines,
+        usize::from(args.post_percent),
+        args.body_min,
+        args.body_max,
+    );
+    let interval = (args.rate > 0)
+        .then(|| Duration::from_secs_f64(args.connections as f64 / args.rate as f64));
     let duration = Duration::from_secs(args.duration);
     let warmup = Duration::from_secs(args.warmup);
     let request_timeout = Duration::from_secs(args.timeout);
@@ -645,15 +851,24 @@ async fn run(args: Args) -> Result<bool, String> {
     let measure_start = now + warmup;
     let measure_end = measure_start + duration;
 
+    let plan = Arc::new(Plan {
+        target_addr: target.connect_addr.clone(),
+        requests,
+        interval,
+        measure_start,
+        measure_end,
+        request_timeout,
+    });
     let sample_cap = worker_cap(args.connections);
     let mut tasks = JoinSet::new();
     for index in 0..args.connections {
         tasks.spawn(worker(
-            target.connect_addr.clone(),
-            request.clone(),
-            measure_start,
-            measure_end,
-            request_timeout,
+            plan.clone(),
+            index,
+            // Spread the connections evenly over one interval.
+            now + interval
+                .unwrap_or_default()
+                .mul_f64(index as f64 / args.connections as f64),
             sample_cap,
             // Distinct, non-zero seeds.
             (index as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 0x2545_f491_4f6c_dd1d,
@@ -690,6 +905,9 @@ async fn run(args: Args) -> Result<bool, String> {
             "warmup_seconds": args.warmup,
             "rps": rps,
             "requests": totals.requests,
+            "requests_with_warmup": totals.all_requests,
+            "post_percent": args.post_percent,
+            "target_rate": args.rate,
             "bytes": totals.body_bytes,
             "body_bytes_per_second": bytes_per_sec,
             "errors": totals.errors,

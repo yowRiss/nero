@@ -139,6 +139,42 @@ Median RPS, median p99 in parentheses; 0 errors and 0 non-2xx in all runs.
 - **Access log on** (1 KiB, output discarded): 199,037–284,012 RPS in two runs, 40,784–41,294 before.
 - Client and servers share 4 vCPUs. Differences below about 10% are not meaningful.
 
+## Mixed GET/POST proxy, NERO vs nginx (2026-12-31)
+
+`bench/mixed.py`, 300 connections, 70% `POST`. NERO `43c210c`, nginx 1.30.9 (Fedora), Core i3-1215U, Linux 7.3.6, server on the 4 E-cores, client and upstream on the P-cores. Median (range) of 5 rounds of 2 s after 1 s warm-up; no errors and no lost log lines in any run.
+
+**A: 5,000 requests/s, upstream answers at once** (`bench/mixed.py`)
+
+| Server | CPU ms per 1,000 requests | p50 ms | p99 ms | PSS MiB | RSS MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| NERO, log off | 54.9 (53.7–55.5) | 0.15 | 0.31 (0.26–0.32) | 12.3 | 14.7 |
+| nginx, log off | 48.6 (46.9–48.9) | 0.18 | 0.36 (0.36–3.06) | 7.2 | 28.4 |
+| NERO, log on | 61.9 (59.9–63.7) | 0.15 | 0.29 (0.27–0.32) | 12.5 | 14.8 |
+| nginx, log on | 54.7 (52.2–56.2) | 0.20 | 0.37 (0.36–0.37) | 7.2 | 28.4 |
+| nginx, buffered log | 51.2 (50.6–52.9) | 0.20 | 0.37 (0.35–0.38) | 7.2 | 28.4 |
+
+**B: 1,100 requests/s, upstream takes 240 ms** (`bench/mixed.py --rate 1100 --upstream-delay 240`)
+
+| Server | CPU ms per 1,000 requests | p50 ms | p99 ms | PSS MiB | RSS MiB |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| NERO, log off | 142.8 (133.2–143.4) | 241.32 | 242.21 (242.16–242.27) | 19.1 | 21.4 |
+| nginx, log off | 102.1 (96.5–108.9) | 241.35 | 242.18 (242.16–242.19) | 8.9 | 29.9 |
+| NERO, log on | 134.1 (131.9–138.9) | 241.27 | 242.14 (242.12–242.21) | 19.2 | 21.5 |
+| nginx, log on | 106.7 (102.8–111.8) | 241.36 | 242.20 (242.14–242.26) | 8.9 | 29.9 |
+| nginx, buffered log | 102.1 (101.8–104.5) | 241.36 | 242.16 (242.13–242.22) | 9.1 | 30.4 |
+
+NERO uses more CPU than nginx in both: 13% in A and 26% in B with the log on. The cause is the general path. The same load with fewer `POST` requests, log off, at 5,000 requests/s:
+
+| Share of `POST` | NERO | nginx |
+| --- | ---: | ---: |
+| 0% (fast path only) | 36.0 (29.1–36.8) | 45.5 (36.2–47.1) |
+| 10% | 51.6 (49.9–52.9) | 48.2 (45.6–51.0) |
+| 70% | 54.9 (53.7–55.5) | 48.6 (46.9–48.9) |
+
+One `POST` moves its connection to the general path for good, so 10% `POST` already costs almost as much as 70%.
+
+In B, the differences between log on and log off are within the variation of the runs.
+
 ## Remote comparison on instabox (NERO vs NGINX vs Caddy, 2026-12-29)
 
 > **Outdated, and the proxy comparison is wrong.** These numbers predate the fast path. The NGINX configuration had no upstream `keepalive`, so NGINX opened a new connection per request; with it, NGINX was faster than NERO at that time (95,558 vs 66,146 RPS).
